@@ -373,8 +373,13 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
   - Реализован `backend/gnome.rs`: `gsettings get … sources/current` и долгоживущий
     `gsettings monitor … current` (событийно, без поллинга).
   - `BackendKind::Gnome`; `auto` пробует KDE → GNOME → XKB.
-  - Проверено локально: `0 (US) → 1 (RU) → 0 (US)` по изменению `gsettings current`.
-  - **Осталось:** прогон в реальной GNOME-сессии (нужно переключение сеанса на u24).
+  - Проверено локально и **в реальной GNOME Wayland-сессии** на u24:
+    `0 (US) → 1 (RU) → 0 (US)`; оверлей через Xwayland отрисован.
+
+- [ ] **M3-13** Мягкий режим без X11 — `0.5 д`
+  - Если X-сервер недоступен (GNOME Wayland без Xwayland): не падать, а работать
+    без бейджа (бэкенд + трей) и показать уведомление.
+  - **DoD:** запуск в сессии без Xwayland не завершается ошибкой.
 
 - [ ] **M3-09** Нативный рендерер (layer-shell) — `2–3 д`
   - `wlr-layer-shell` + `keyboard-interactivity: none`, пустой input region.
