@@ -377,7 +377,9 @@ fn show_badge(
         log::debug("бейдж недоступен: нет X11");
         return Ok(());
     };
-    if ctx.runtime.cfg.behavior.suppress_fullscreen && overlay.active_window_is_fullscreen() {
+    // X11 — по `_NET_WM_STATE`, KDE (в т.ч. Wayland) — по данным KWin-скрипта.
+    let fullscreen = overlay.active_window_is_fullscreen() || focus_kwin::active_fullscreen();
+    if ctx.runtime.cfg.behavior.suppress_fullscreen && fullscreen {
         log::debug("показ подавлен: активно полноэкранное окно");
         return Ok(());
     }

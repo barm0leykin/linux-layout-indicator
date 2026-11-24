@@ -15,6 +15,7 @@
 //! Скрипт безвреден: он только вызывает наш метод и ничего не меняет.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -30,22 +31,68 @@ const IFACE: &str = "org.layoutindicator.Focus";
 const SCRIPT_NAME: &str = "layout-indicator-focus";
 
 const SCRIPT: &str = r#"
-// Сгенерировано layout-indicator. Сообщает о смене активного окна.
-// KWin 5.25+ — windowActivated, KWin 5.24 — clientActivated.
-function layoutIndicatorActivated() {
+// Сгенерировано layout-indicator. Сообщает о смене активного окна
+// и о его полноэкранном состоянии. Ничего в системе не меняет.
+function layoutIndicatorActiveWindow() {
+    if (workspace.activeWindow) {
+        return workspace.activeWindow;
+    }
+    return workspace.activeClient ? workspace.activeClient : null;
+}
+
+function layoutIndicatorReportState(window) {
+    var active = layoutIndicatorActiveWindow();
+    if (window && active && window !== active) {
+        return; // состояние неактивного окна нам не нужно
+    }
+    callDBus(
+        "org.layoutindicator.Focus",
+        "/Focus",
+        "org.layoutindicator.Focus",
+        "WindowState",
+        window && window.fullScreen ? true : false
+    );
+}
+
+function layoutIndicatorActivated(window) {
     callDBus(
         "org.layoutindicator.Focus",
         "/Focus",
         "org.layoutindicator.Focus",
         "WindowActivated"
     );
+    layoutIndicatorReportState(window);
 }
+
+function layoutIndicatorTrack(window) {
+    if (!window || !window.fullScreenChanged) {
+        return;
+    }
+    window.fullScreenChanged.connect(function () {
+        layoutIndicatorReportState(window);
+    });
+}
+
+// KWin 5.25+/6 — windowActivated/windowAdded, KWin 5.x — clientActivated/clientAdded.
 if (workspace.windowActivated) {
     workspace.windowActivated.connect(layoutIndicatorActivated);
+    workspace.windowAdded.connect(layoutIndicatorTrack);
 } else if (workspace.clientActivated) {
     workspace.clientActivated.connect(layoutIndicatorActivated);
+    workspace.clientAdded.connect(layoutIndicatorTrack);
 }
 "#;
+
+/// Активное окно развёрнуто на весь экран (по данным KWin).
+///
+/// Обновляется методом [`FocusService::window_state`] — его вызывает скрипт
+/// при активации окна и при смене его полноэкранного состояния.
+static ACTIVE_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Полноэкранное ли сейчас активное окно (KDE, включая Wayland).
+pub fn active_fullscreen() -> bool {
+    ACTIVE_FULLSCREEN.load(Ordering::Relaxed)
+}
 
 /// Доступен ли KWin с scripting-интерфейсом (KDE, X11 или Wayland).
 pub fn available() -> bool {
@@ -137,6 +184,13 @@ impl FocusService {
     fn window_activated(&self) {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(());
+        }
+    }
+
+    /// Полноэкранное состояние активного окна (KWin-скрипт).
+    fn window_state(&self, fullscreen: bool) {
+        if ACTIVE_FULLSCREEN.swap(fullscreen, Ordering::Relaxed) != fullscreen {
+            crate::log::debug(&format!("фокус: активное окно fullscreen = {fullscreen}"));
         }
     }
 }

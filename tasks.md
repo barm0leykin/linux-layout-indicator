@@ -419,9 +419,16 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
   - GNOME Wayland — по-прежнему нужен Shell extension; задокументировано в README.
   - **DoD:** `show_on_focus` работает для нативных Wayland-окон на KDE. ✔ (KDE 5/6)
 
-- [ ] **M3-11** Подавление fullscreen под Wayland — `0.3 д`
-  - `_NET_WM_STATE` отражает только X11-окна. Нужен источник из композитора.
-  - **DoD:** в полноэкранном нативном приложении бейдж не показывается.
+- [x] **M3-11** Подавление fullscreen под Wayland — `0.3 д`
+  - `_NET_WM_STATE` отражает только X11-окна. Источник из композитора — тот же
+    KWin-скрипт: метод `WindowState(bool)` + подписка на `fullScreenChanged`
+    каждого окна; состояние хранится в `AtomicBool` (`focus_kwin::active_fullscreen`).
+  - `show_badge` подавляет показ при `suppress_fullscreen` и fullscreen-окне.
+  - **Проверено (Plasma 5.24 X11):** `w.fullScreen = true` через KWin-скрипт →
+    `фокус: активное окно fullscreen = true` → смена раскладки →
+    `показ подавлен: активно полноэкранное окно`.
+  - GNOME Wayland — недоступно без Shell extension (задокументировано).
+  - **DoD:** в полноэкранном нативном приложении бейдж не показывается. ✔ (KDE)
 
 - [ ] **M3-12** Движок клика под Wayland — `0.3 д` (или задокументировать отказ)
   - XInput2 в Xwayland не видит ввод в нативные Wayland-окна.
