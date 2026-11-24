@@ -88,6 +88,8 @@
 | `render_badge(...)` | **чистая функция**: appearance + шрифт + слои → `Pixmap` |
 | `rounded_rect`, `draw_text`, `blend_pixel` | примитивы (tiny-skia + ab_glyph) |
 | `X11Overlay` | ARGB-окно: `override_redirect`, пустая input-shape, `put_image` |
+| `WaylandOverlay` | layer-surface: `wl_shm` + memfd, `zwlr_layer_shell_v1`, пустой input region, `buffer_scale` |
+| `Overlay` (enum) | единый интерфейс `draw_at/hide/root_size/…`; выбор движка в одном месте |
 
 ### 3.5 `a11y.rs` — каретка через AT-SPI
 
@@ -129,7 +131,7 @@ XKB event / KDE layoutChanged
         │
    resolve_anchor() → position_for() → Presenter::show()
         │
-   каждый кадр: render_badge() → X11Overlay::draw_at()
+   каждый кадр: render_badge() → Overlay::draw_at()   (X11 или layer-shell)
 ```
 
 ### 4.2 Фокус на текстовом поле (GTK/Electron)
@@ -221,6 +223,8 @@ events. Фоновый поллинг есть только как аварий�
 - `Runtime` — фасад над «окружением» (конфиг + шрифт + окно), скрывает их
   пересоздание при hot reload.
 - `X11Overlay` — фасад над X11-протоколом (окно, GC, shape, put_image).
+- `WaylandOverlay` — фасад над Wayland (layer-surface, `wl_shm`, memfd);
+  `Overlay` — Strategy по выбору рендерера, интерфейс одинаковый.
 
 ### 6.9 Guard / RAII
 
@@ -289,8 +293,10 @@ events. Фоновый поллинг есть только как аварий�
 
 ## 9. Известные ограничения архитектуры
 
-- Рендерер привязан к X11 (`X11Overlay`): для Wayland нужен отдельный
-  `LayerShellOverlay` либо отрисовка силами композитора.
+- Два рендерера: X11 (`X11Overlay`) и нативный Wayland (`WaylandOverlay`,
+  `zwlr_layer_shell_v1`). GNOME layer-shell не реализует — там Xwayland.
+  Позиция указателя, активное окно и fullscreen на Wayland недоступны
+  (нет протоколов), мультимонитор в `WaylandOverlay` пока не поддержан.
 - Каретка доступна не везде: Qt требует полного обхода (дорого и рискованно),
   терминалы не отдают её вовсе.
 - Главный цикл однопоточный: тяжёлый запрос каретки блокирует анимацию на

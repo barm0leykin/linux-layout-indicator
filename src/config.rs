@@ -112,6 +112,23 @@ pub struct Appearance {
     pub background_alpha: f32,
 }
 
+impl Appearance {
+    /// Тот же вид, но в физических пикселях: нужно для HiDPI на Wayland,
+    /// где буфер рисуется с `buffer_scale = N`.
+    pub fn scaled(&self, factor: f32) -> Self {
+        if factor <= 1.0 {
+            return self.clone();
+        }
+        let mut scaled = self.clone();
+        scaled.width = (self.width as f32 * factor).round() as u32;
+        scaled.height = (self.height as f32 * factor).round() as u32;
+        scaled.corner_radius = self.corner_radius * factor;
+        scaled.font_size = self.font_size * factor;
+        scaled.border_width = self.border_width * factor;
+        scaled
+    }
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
@@ -353,6 +370,26 @@ mod tests {
         let mut cfg = Config::default();
         cfg.backend.polling_ms = Some(1);
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn scaled_multiplies_geometry_and_keeps_colors() {
+        let mut app = Appearance::default();
+        app.background_color = Some(Color::new(9, 8, 7));
+        let scaled = app.scaled(2.0);
+        assert_eq!(scaled.width, app.width * 2);
+        assert_eq!(scaled.height, app.height * 2);
+        assert_eq!(scaled.font_size, app.font_size * 2.0);
+        assert_eq!(scaled.border_width, app.border_width * 2.0);
+        assert_eq!(scaled.background_color, app.background_color);
+    }
+
+    #[test]
+    fn scaled_by_one_is_identity() {
+        let app = Appearance::default();
+        let scaled = app.scaled(1.0);
+        assert_eq!(scaled.width, app.width);
+        assert_eq!(scaled.font_size, app.font_size);
     }
 
     #[test]

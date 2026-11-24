@@ -383,12 +383,24 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
     уведомление отправлено; click/focus-наблюдатели корректно деградируют.
   - **DoD:** запуск в сессии без Xwayland не завершается ошибкой.
 
-- [ ] **M3-09** Нативный рендерер (layer-shell) — `2–3 д`
+- [x] **M3-09** Нативный рендерер (layer-shell) — `2–3 д`
   - `wlr-layer-shell` + `keyboard-interactivity: none`, пустой input region.
   - Зачем: независимость от Xwayland, чёткость на HiDPI/fractional scaling,
     корректное позиционирование в координатах вывода.
   - Для GNOME layer-shell не поддерживается — там нужен Shell extension.
   - **DoD:** бейдж рисуется нативно на KDE Wayland, Xwayland не требуется.
+  - **Сделано:** `src/renderer/wayland.rs` (`WaylandOverlay`: `wl_shm` + memfd,
+    `zwlr_layer_shell_v1`, слой Overlay, якорь Top|Left, margin от края вывода,
+    пустой input region). Выбор движка — `Overlay` (enum) в `main.rs`:
+    нативный Wayland → X11/Xwayland → soft mode. Принудительно:
+    `LAYOUT_INDICATOR_OVERLAY=x11|wayland`. HiDPI: `wl_output.scale` →
+    `set_buffer_scale` + рендер в физических пикселях (`Appearance::scaled`).
+  - **Проверено:** на u24 во вложенном `kwin_wayland --socket li-test`
+    (GNOME-сессия, Xwayland не участвует): `--doctor` → «layer-shell: ок»,
+    `--demo EN` нарисовал бейдж ровно 88×44 в точке (464, 56).
+  - **Ограничения v1:** один вывод (мультимонитор — позже), позиция указателя
+    недоступна (нет протокола), активное окно/fullscreen недоступны (M3-10/11).
+
 
 - [ ] **M3-10** Триггер «смена активного окна» под Wayland — `0.5–1 д`
   - Проблема: для нативных Wayland-окон `_NET_ACTIVE_WINDOW` становится `0x0`.

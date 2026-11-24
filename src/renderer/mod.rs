@@ -7,6 +7,7 @@
 //! Слоёв текста может быть несколько — так делается кросс-фейд при быстром
 //! переключении (старый текст гаснет, новый проявляется).
 
+pub mod wayland;
 pub mod x11;
 
 use ab_glyph::{Font, FontVec, Glyph, PxScale, ScaleFont, point};

@@ -39,9 +39,79 @@ use backend::BackendKind;
 use config::{Config, Positioning};
 use instance::InstanceGuard;
 use presenter::Presenter;
+use renderer::wayland::WaylandOverlay;
 use renderer::x11::X11Overlay;
 use renderer::{Layer, render_badge};
 use screen::Monitor;
+
+/// Оверлей бейджа: нативный Wayland (layer-shell) или X11/Xwayland.
+///
+/// Обе реализации дают один и тот же минимальный интерфейс: показать буфер
+/// в точке, скрыть, отдать геометрию. Всё, что специфично для X11 (курсор,
+/// активное окно), на Wayland деградирует молча.
+enum Overlay {
+    Wayland(WaylandOverlay),
+    X11(X11Overlay),
+}
+
+impl Overlay {
+    fn draw_at(&mut self, pixmap: &tiny_skia::Pixmap, x: i16, y: i16) -> Result<()> {
+        match self {
+            Self::Wayland(inner) => inner.draw_at(pixmap, x, y),
+            Self::X11(inner) => inner.draw_at(pixmap, x, y),
+        }
+    }
+
+    fn hide(&mut self) -> Result<()> {
+        match self {
+            Self::Wayland(inner) => inner.hide(),
+            Self::X11(inner) => inner.hide(),
+        }
+    }
+
+    fn pointer_position(&self) -> Result<(i16, i16)> {
+        match self {
+            Self::Wayland(inner) => inner.pointer_position(),
+            Self::X11(inner) => inner.pointer_position(),
+        }
+    }
+
+    fn root_size(&self) -> (u16, u16) {
+        match self {
+            Self::Wayland(inner) => inner.root_size(),
+            Self::X11(inner) => inner.root_size(),
+        }
+    }
+
+    fn active_window_is_fullscreen(&self) -> bool {
+        match self {
+            Self::Wayland(inner) => inner.active_window_is_fullscreen(),
+            Self::X11(inner) => inner.active_window_is_fullscreen(),
+        }
+    }
+
+    fn active_window_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        match self {
+            Self::Wayland(inner) => inner.active_window_rect(),
+            Self::X11(inner) => inner.active_window_rect(),
+        }
+    }
+
+    /// Масштаб вывода: на X11 масштабирует сервер, на Wayland рисуем сами.
+    fn scale(&self) -> u32 {
+        match self {
+            Self::Wayland(inner) => inner.scale(),
+            Self::X11(_) => 1,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Wayland(_) => "wayland",
+            Self::X11(_) => "x11",
+        }
+    }
+}
 
 /// Как часто перечитывать список раскладок (пользователь мог добавить новую).
 const LAYOUTS_REFRESH: Duration = Duration::from_secs(5);
@@ -121,7 +191,7 @@ struct Runtime {
     font: ab_glyph::FontVec,
     /// `None` — X11 недоступен (например, GNOME Wayland без Xwayland):
     /// приложение работает без бейджа, но следит за раскладкой и держит трей.
-    overlay: Option<X11Overlay>,
+    overlay: Option<Overlay>,
     config_mtime: Option<SystemTime>,
 }
 
@@ -185,7 +255,7 @@ fn config_mtime() -> Option<SystemTime> {
 /// * `pointer` — всегда мышь.
 fn resolve_anchor(
     runtime: &Runtime,
-    overlay: &X11Overlay,
+    overlay: &Overlay,
     a11y: &mut Option<a11y::A11y>,
     click: &click::ClickState,
     last_caret: Option<(i16, i16)>,
@@ -226,7 +296,12 @@ fn resolve_anchor(
         log::debug("активное окно неизвестно — откат к курсору мыши");
     }
 
-    overlay.pointer_position()
+    // Wayland: позиции указателя нет — привязываемся к верху по центру экрана.
+    overlay.pointer_position().or_else(|err| {
+        let (w, _) = overlay.root_size();
+        log::debug(&format!("{err}: привязка к верху по центру"));
+        Ok((clamp_i16(i32::from(w) / 2), 80))
+    })
 }
 
 fn clamp_i16(value: i32) -> i16 {
@@ -296,21 +371,49 @@ fn show_badge(
     Ok(())
 }
 
-/// Создать оверлей, если X11 доступен.
+/// Создать оверлей: сначала нативный Wayland (layer-shell), затем X11/Xwayland.
 ///
-/// Без X11 (GNOME Wayland без Xwayland) приложение продолжает работать:
-/// раскладка определяется, трей живёт, бейдж просто не показывается.
-fn open_overlay(cfg: &mut Config) -> Option<X11Overlay> {
+/// Если не удалось ни то, ни другое (GNOME Wayland без Xwayland), приложение
+/// продолжает работать: раскладка определяется, трей живёт, бейдж не показывается.
+///
+/// Принудительный выбор для отладки: `LAYOUT_INDICATOR_OVERLAY=x11|wayland`.
+fn open_overlay(cfg: &mut Config) -> Option<Overlay> {
+    let forced = std::env::var("LAYOUT_INDICATOR_OVERLAY").ok();
+    let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    let try_wayland = match forced.as_deref() {
+        Some("wayland") => true,
+        Some("x11") => false,
+        _ => wayland_session,
+    };
+
+    if try_wayland {
+        match WaylandOverlay::new(cfg.appearance.width, cfg.appearance.height) {
+            Ok(overlay) => {
+                log::info("бейдж: нативный Wayland (layer-shell)");
+                // На Wayland композитор есть всегда — прозрачность работает.
+                apply_environment(cfg, true);
+                return Some(Overlay::Wayland(overlay));
+            }
+            Err(err) => log::info(&format!("нативный Wayland недоступен: {err}")),
+        }
+    }
+
     match X11Overlay::new(cfg.appearance.width, cfg.appearance.height) {
         Ok(overlay) => {
-            apply_environment(cfg, &overlay);
-            Some(overlay)
+            if wayland_session {
+                log::info("бейдж: X11 через Xwayland");
+            } else {
+                log::info("бейдж: X11");
+            }
+            apply_environment(cfg, overlay.compositor_present());
+            Some(Overlay::X11(overlay))
         }
         Err(err) => {
             log::info(&format!("бейдж недоступен: нет X11 ({err})"));
             notify::show(
                 "Бейдж недоступен",
-                "Нет X11-сервера (Xwayland не запущен). Раскладка определяется, индикатор не показывается.",
+                "Нет ни layer-shell, ни X11-сервера (Xwayland не запущен). Раскладка определяется, индикатор не показывается.",
             );
             None
         }
@@ -318,9 +421,9 @@ fn open_overlay(cfg: &mut Config) -> Option<X11Overlay> {
 }
 
 /// Подстроить конфигурацию под окружение.
-fn apply_environment(cfg: &mut Config, overlay: &X11Overlay) {
+fn apply_environment(cfg: &mut Config, compositor: bool) {
     // Без композитора альфа-канал не смешивается — рисуем непрозрачно.
-    if !overlay.compositor_present() {
+    if !compositor {
         log::debug("композитор не найден: прозрачность отключена");
         cfg.appearance.background_alpha = 1.0;
     }
@@ -509,9 +612,9 @@ fn run() -> Result<()> {
                     let layers = presenter.layers();
                     let refs: Vec<Layer<'_>> =
                         layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                    let pixmap =
-                        render_badge(&runtime.cfg.appearance, &runtime.font, &refs, opacity)
-                            .context("не удалось отрисовать бейдж")?;
+                    let style = runtime.cfg.appearance.scaled(overlay.scale() as f32);
+                    let pixmap = render_badge(&style, &runtime.font, &refs, opacity)
+                        .context("не удалось отрисовать бейдж")?;
                     overlay.draw_at(&pixmap, position.0, position.1)?;
                 }
             }
@@ -576,15 +679,18 @@ fn backend_thread(tx: mpsc::Sender<Result<Signal>>, kind: BackendKind, polling_m
 
 /// Однократный показ бейджа — для проверки внешнего вида.
 fn demo(text: &str) -> Result<()> {
-    let cfg = Config::load()?;
+    let mut cfg = Config::load()?;
     let font = renderer::load_font(&cfg.appearance.font_path)?;
-    let mut overlay = X11Overlay::new(cfg.appearance.width, cfg.appearance.height)?;
+    let mut overlay = open_overlay(&mut cfg).context("нет ни layer-shell, ни X11-сервера")?;
 
-    let anchor = overlay.pointer_position()?;
+    let anchor = overlay.pointer_position().unwrap_or_else(|_| {
+        let (w, _) = overlay.root_size();
+        (clamp_i16(i32::from(w) / 2), 80)
+    });
     let position = position_for(&cfg, anchor, &overlay, &screen::monitors());
     println!(
-        "окно 0x{:x} в ({}, {})",
-        overlay.window_id(),
+        "бейдж ({}) в ({}, {})",
+        overlay.kind(),
         position.0,
         position.1
     );
@@ -597,7 +703,8 @@ fn demo(text: &str) -> Result<()> {
             Some(opacity) => {
                 let layers = presenter.layers();
                 let refs: Vec<Layer<'_>> = layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                let pixmap = render_badge(&cfg.appearance, &font, &refs, opacity)
+                let style = cfg.appearance.scaled(overlay.scale() as f32);
+                let pixmap = render_badge(&style, &font, &refs, opacity)
                     .context("не удалось отрисовать бейдж")?;
                 overlay.draw_at(&pixmap, position.0, position.1)?;
                 thread::sleep(presenter.frame_delay());
@@ -641,7 +748,7 @@ fn watch(backend_override: Option<String>) -> Result<()> {
 fn position_for(
     cfg: &Config,
     anchor: (i16, i16),
-    overlay: &X11Overlay,
+    overlay: &Overlay,
     monitors: &[Monitor],
 ) -> (i16, i16) {
     let w = cfg.appearance.width as i32;
@@ -693,7 +800,9 @@ fn doctor() -> Result<()> {
     }
 
     if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-        println!("ВНИМАНИЕ: сессия Wayland — поддержка не реализована (этап M3)");
+        println!(
+            "сессия Wayland: бейдж — через layer-shell (KDE/sway) или Xwayland (GNOME)"
+        );
     }
 
     let cfg = Config::load()?;
@@ -720,6 +829,14 @@ fn doctor() -> Result<()> {
 
     let codes = layout::layout_codes();
     println!("раскладки: {codes:?}");
+
+    match WaylandOverlay::new(cfg.appearance.width, cfg.appearance.height) {
+        Ok(overlay) => {
+            let (w, h) = overlay.root_size();
+            println!("Wayland layer-shell: ок, вывод {w}x{h}");
+        }
+        Err(err) => println!("Wayland layer-shell: нет — {err}"),
+    }
 
     match X11Overlay::new(cfg.appearance.width, cfg.appearance.height) {
         Ok(overlay) => {
