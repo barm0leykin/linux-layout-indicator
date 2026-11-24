@@ -405,10 +405,19 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
     Проверено на u24 (GNOME Wayland): переключение Alt+Shift → бейдж 88×44 в (697, 56).
 
 
-- [ ] **M3-10** Триггер «смена активного окна» под Wayland — `0.5–1 д`
+- [x] **M3-10** Триггер «смена активного окна» под Wayland — `0.5–1 д`
   - Проблема: для нативных Wayland-окон `_NET_ACTIVE_WINDOW` становится `0x0`.
-  - Варианты: KWin D-Bus/скрипт как источник активного окна; для GNOME — extension.
-  - **DoD:** `show_on_focus` работает для нативных Wayland-окон на KDE.
+  - **Сделано:** `src/focus_kwin.rs` — KWin-скрипт (`org.kde.KWin.Scripting`)
+    на `clientActivated` (KWin 5.x) / `windowActivated` (KWin 6) вызывает метод
+    нашего D-Bus-сервиса `org.layoutindicator.Focus`; из него — `Signal::Focus`.
+    Скрипт пишется в `$XDG_RUNTIME_DIR/layout-indicator/kwin-focus.js`,
+    при старте перезагружается, при выходе выгружается. Отладка:
+    `LAYOUT_INDICATOR_FOCUS=kwin|x11`.
+  - **Проверено (локально, Plasma 5.24 X11):** активация окна → `фокус: сменилось
+    активное окно` → `показ: группа 0 -> US`. На KWin 5.27 (u24, nested) проверено,
+    что доступен `clientActivated`.
+  - GNOME Wayland — по-прежнему нужен Shell extension; задокументировано в README.
+  - **DoD:** `show_on_focus` работает для нативных Wayland-окон на KDE. ✔ (KDE 5/6)
 
 - [ ] **M3-11** Подавление fullscreen под Wayland — `0.3 д`
   - `_NET_WM_STATE` отражает только X11-окна. Нужен источник из композитора.

@@ -224,7 +224,18 @@ gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
 ## Показ при смене окна и фокусе поля
 
 `behavior.show_on_focus: true` — показывать раскладку при переходе в другое окно.
-Триггер — смена активного окна (`_NET_ACTIVE_WINDOW`), работает **без** accessibility.
+Триггер — смена активного окна, работает **без** accessibility.
+
+| Сессия | Источник события |
+|---|---|
+| X11 | `_NET_ACTIVE_WINDOW` (X11-свойство) |
+| KDE (X11 и Wayland) | KWin-скрипт `layout-indicator-focus` → наш D-Bus-сервис `org.layoutindicator.Focus` |
+| GNOME Wayland | недоступно: `_NET_ACTIVE_WINDOW` пуст для нативных окон, публичного API нет (нужно расширения Shell) |
+
+В KDE скрипт живёт в `$XDG_RUNTIME_DIR/layout-indicator/kwin-focus.js`; он только
+вызывает наш D-Bus-метод и ничего не меняет. При выходе приложение выгружает его,
+при старте — перезагружает (в KWin 5.x сигнал называется `clientActivated`,
+в KWin 6 — `windowActivated`, поддерживаются оба).
 
 Если accessibility включена, дополнительно срабатывает **фокус на текстовом поле** —
 в том числе клик по полю внутри уже активного окна (подписка на

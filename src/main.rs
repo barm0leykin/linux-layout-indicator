@@ -18,6 +18,7 @@ mod backend;
 mod click;
 mod config;
 mod focus;
+mod focus_kwin;
 mod instance;
 mod layout;
 mod log;
@@ -485,14 +486,32 @@ fn run() -> Result<()> {
     thread::spawn(move || backend_thread(layout_tx, backend_kind, polling_ms));
 
     // Смена активного окна — только для показа по фокусу.
+    // KDE: через KWin-скрипт (работает и на Wayland), прочие — через X11.
+    // Принудительный выбор для отладки: LAYOUT_INDICATOR_FOCUS=kwin|x11.
     let focus_tx = tx.clone();
     thread::spawn(move || {
         let (inner_tx, inner_rx) = mpsc::channel();
-        thread::spawn(move || {
-            if let Err(err) = focus::watch(inner_tx) {
-                log::debug(&format!("слежение за фокусом остановлено: {err}"));
+        let forced = std::env::var("LAYOUT_INDICATOR_FOCUS").ok();
+        let use_kwin = match forced.as_deref() {
+            Some("kwin") => true,
+            Some("x11") => false,
+            _ => wayland_session() && focus_kwin::available(),
+        };
+
+        if use_kwin {
+            log::info("фокус: источник — KWin-скрипт (D-Bus)");
+            if !focus_kwin::spawn(inner_tx.clone()) {
+                log::info("фокус: KWin-поток не запустился");
             }
-        });
+        } else {
+            log::debug("фокус: источник — X11 _NET_ACTIVE_WINDOW");
+            thread::spawn(move || {
+                if let Err(err) = focus::watch(inner_tx) {
+                    log::debug(&format!("слежение за фокусом остановлено: {err}"));
+                }
+            });
+        }
+
         while inner_rx.recv().is_ok() {
             if focus_tx.send(Ok(Signal::Focus)).is_err() {
                 break;
@@ -559,6 +578,7 @@ fn run() -> Result<()> {
                 show_badge(&mut ctx, &mut presenter, group, None, false)?;
             }
             Ok(Ok(Signal::Focus)) => {
+                log::debug("фокус: сменилось активное окно");
                 if runtime.cfg.behavior.show_on_focus {
                     let allowed = if runtime.cfg.behavior.focus_requires_text_field {
                         let worker = a11y.get_or_insert_with(a11y::A11y::spawn);
@@ -651,6 +671,9 @@ fn run() -> Result<()> {
             }
         }
     }
+
+    // Убираем за собой KWin-скрипт, чтобы он не стучался в мёртвый сервис.
+    focus_kwin::unload();
 
     Ok(())
 }
