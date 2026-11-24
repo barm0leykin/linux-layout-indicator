@@ -82,9 +82,12 @@ backend:
 
 | `backend.kind` | Механизм | Где работает |
 |---|---|---|
-| `auto` (по умолчанию) | KDE D-Bus, иначе XKB | везде, выбор автоматический |
+| `auto` (по умолчанию) | KDE D-Bus → GNOME gsettings → XKB | везде, выбор автоматический |
 | `kde` | `org.kde.KeyboardLayouts` (`getLayout`, сигнал `layoutChanged`) | KDE X11 **и** KDE Wayland |
+| `gnome` | `gsettings` (`org.gnome.desktop.input-sources`) + `gsettings monitor` | GNOME, включая Wayland |
 | `xkb` | `XkbStateNotify` | прочие X11 (i3, Xfce) |
+
+Проверить конкретный движок: `layout-indicator --watch --backend gnome`.
 
 `theme: auto` определяет тему по `~/.config/kdeglobals` (KDE); если определить
 не удалось — используется тёмная палитра.

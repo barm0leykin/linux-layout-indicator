@@ -2,6 +2,7 @@
 //!
 //! Реализации: X11 (M1), KWin/Wayland (M3), Windows/macOS (M5, бэклог).
 
+pub mod gnome;
 pub mod kde;
 pub mod x11;
 
@@ -11,11 +12,13 @@ use anyhow::Result;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
-    /// KDE D-Bus, если доступен, иначе XKB.
+    /// KDE D-Bus, затем GNOME gsettings, иначе XKB.
     #[default]
     Auto,
     /// Только `org.kde.KeyboardLayouts` (KDE X11 и Wayland).
     Kde,
+    /// Только `gsettings` (GNOME, в том числе Wayland).
+    Gnome,
     /// Только XKB-события (прочие X11).
     Xkb,
 }
@@ -24,20 +27,27 @@ pub enum BackendKind {
 pub fn open(kind: BackendKind) -> Result<Box<dyn Backend>> {
     match kind {
         BackendKind::Kde => Ok(Box::new(kde::KdeBackend::new()?)),
+        BackendKind::Gnome => Ok(Box::new(gnome::GnomeBackend::new()?)),
         BackendKind::Xkb => Ok(Box::new(x11::X11Backend::new()?)),
-        BackendKind::Auto => match kde::KdeBackend::new() {
-            Ok(backend) => Ok(Box::new(backend)),
-            Err(err) => {
-                crate::log::debug(&format!("KDE-бэкенд недоступен: {err}"));
-                Ok(Box::new(x11::X11Backend::new()?))
+        BackendKind::Auto => {
+            match kde::KdeBackend::new() {
+                Ok(backend) => return Ok(Box::new(backend)),
+                Err(err) => crate::log::debug(&format!("KDE-бэкенд недоступен: {err}")),
             }
-        },
+            match gnome::GnomeBackend::new() {
+                Ok(backend) => return Ok(Box::new(backend)),
+                Err(err) => crate::log::debug(&format!("GNOME-бэкенд недоступен: {err}")),
+            }
+            Ok(Box::new(x11::X11Backend::new()?))
+        }
     }
 }
 
-/// Коды раскладок: сначала спрашиваем KDE, иначе — из конфигурации XKB.
+/// Коды раскладок: KDE → GNOME → конфигурация XKB.
 pub fn layout_codes() -> Vec<String> {
-    kde::layout_codes().unwrap_or_else(crate::layout::layout_codes)
+    kde::layout_codes()
+        .or_else(gnome::layout_codes)
+        .unwrap_or_else(crate::layout::layout_codes)
 }
 
 /// Смена раскладки: новый индекс группы.

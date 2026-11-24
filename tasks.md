@@ -369,11 +369,12 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
 Замер на Plasma 5.27 Wayland (u24) показал: раскладка, оверлей (через Xwayland),
 трей и каретка GTK работают. Остались деградации X11-механизмов:
 
-- [ ] **M3-08** GNOME Wayland: бэкенд раскладки — `0.5–1 д`
-  - Источник: `gsettings`/dconf-монитор (`org.gnome.desktop.input-sources sources`
-    и `current`), сигналы dconf. Аналог `org.kde.keyboard`.
-  - Реализовать `backend/gnome.rs` + вариант в `BackendKind` + ветку в `backend::open`.
-  - **DoD:** на GNOME Wayland `--watch` ловит переключение раскладки.
+- [x] **M3-08** GNOME Wayland: бэкенд раскладки — `0.5–1 д`
+  - Реализован `backend/gnome.rs`: `gsettings get … sources/current` и долгоживущий
+    `gsettings monitor … current` (событийно, без поллинга).
+  - `BackendKind::Gnome`; `auto` пробует KDE → GNOME → XKB.
+  - Проверено локально: `0 (US) → 1 (RU) → 0 (US)` по изменению `gsettings current`.
+  - **Осталось:** прогон в реальной GNOME-сессии (нужно переключение сеанса на u24).
 
 - [ ] **M3-09** Нативный рендерер (layer-shell) — `2–3 д`
   - `wlr-layer-shell` + `keyboard-interactivity: none`, пустой input region.

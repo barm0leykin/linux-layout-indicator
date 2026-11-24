@@ -69,7 +69,7 @@ fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--watch") {
-        return watch();
+        return watch(arg_value(&args, "--backend"));
     }
     if args.iter().any(|a| a == "--caret-probe") {
         return caret_probe();
@@ -93,7 +93,7 @@ fn print_help() {
     println!();
     println!("  (без опций)          запустить демон");
     println!("  --demo <TEXT>        показать бейдж один раз, например --demo EN");
-    println!("  --watch              печатать смену раскладки (отладка)");
+    println!("  --watch [--backend X] печатать смену раскладки; X = auto|kde|gnome|xkb");
     println!("  --caret-probe        попробовать получить позицию каретки через AT-SPI");
     println!("  --doctor             диагностика окружения");
     println!("  --print-config       напечатать YAML с настройками по умолчанию");
@@ -579,9 +579,17 @@ fn demo(text: &str) -> Result<()> {
 }
 
 /// Отладочный режим: печатает каждое переключение раскладки.
-fn watch() -> Result<()> {
-    let mut backend = backend::open(BackendKind::Auto)?;
-    let codes = layout::layout_codes();
+fn watch(backend_override: Option<String>) -> Result<()> {
+    // Конфиг уважаем; флаг `--backend` позволяет принудительно выбрать движок.
+    let cfg = Config::load()?;
+    let kind = match backend_override.as_deref() {
+        Some("kde") => BackendKind::Kde,
+        Some("gnome") => BackendKind::Gnome,
+        Some("xkb") => BackendKind::Xkb,
+        _ => cfg.backend.kind,
+    };
+    let mut backend = backend::open(kind)?;
+    let codes = backend::layout_codes();
 
     println!("раскладки: {:?}", codes);
     let group = backend.current_group()?;
