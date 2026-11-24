@@ -296,12 +296,24 @@ fn resolve_anchor(
         log::debug("активное окно неизвестно — откат к курсору мыши");
     }
 
-    // Wayland: позиции указателя нет — привязываемся к верху по центру экрана.
+    // Wayland: координаты X-указателя недостоверны (Xwayland отдаёт последнюю
+    // известную позицию). В auto-режиме честнее встать по центру сверху.
+    if wayland_session() && matches!(mode, Auto) {
+        log::debug("Wayland: указатель недостоверен — верх по центру");
+        let (w, _) = overlay.root_size();
+        return Ok((clamp_i16(i32::from(w) / 2), 80));
+    }
+
     overlay.pointer_position().or_else(|err| {
         let (w, _) = overlay.root_size();
         log::debug(&format!("{err}: привязка к верху по центру"));
         Ok((clamp_i16(i32::from(w) / 2), 80))
     })
+}
+
+/// Запущены ли мы в Wayland-сессии (нативной или через Xwayland).
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn clamp_i16(value: i32) -> i16 {
@@ -379,12 +391,12 @@ fn show_badge(
 /// Принудительный выбор для отладки: `LAYOUT_INDICATOR_OVERLAY=x11|wayland`.
 fn open_overlay(cfg: &mut Config) -> Option<Overlay> {
     let forced = std::env::var("LAYOUT_INDICATOR_OVERLAY").ok();
-    let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let in_wayland = wayland_session();
 
     let try_wayland = match forced.as_deref() {
         Some("wayland") => true,
         Some("x11") => false,
-        _ => wayland_session,
+        _ => in_wayland,
     };
 
     if try_wayland {
@@ -401,7 +413,7 @@ fn open_overlay(cfg: &mut Config) -> Option<Overlay> {
 
     match X11Overlay::new(cfg.appearance.width, cfg.appearance.height) {
         Ok(overlay) => {
-            if wayland_session {
+            if in_wayland {
                 log::info("бейдж: X11 через Xwayland");
             } else {
                 log::info("бейдж: X11");
