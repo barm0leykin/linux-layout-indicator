@@ -21,6 +21,7 @@ mod focus;
 mod instance;
 mod layout;
 mod log;
+mod notify;
 mod presenter;
 mod renderer;
 mod screen;
@@ -162,7 +163,10 @@ impl Runtime {
                 self.overlay = overlay;
                 log::info("конфигурация перезагружена");
             }
-            Err(err) => log::info(&format!("конфигурация не применена: {err}")),
+            Err(err) => {
+                log::info(&format!("конфигурация не применена: {err}"));
+                notify::show("Конфигурация не применена", &err.to_string());
+            }
         }
         Ok(())
     }
@@ -460,7 +464,10 @@ fn run() -> Result<()> {
                     show_badge(&mut ctx, &mut presenter, last_group, anchor, true)?;
                 }
             }
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => {
+                notify::show("Layout Indicator: ошибка", &err.to_string());
+                return Err(err);
+            }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 runtime.maybe_reload()?;
