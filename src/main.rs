@@ -119,7 +119,9 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 struct Runtime {
     cfg: Config,
     font: ab_glyph::FontVec,
-    overlay: X11Overlay,
+    /// `None` — X11 недоступен (например, GNOME Wayland без Xwayland):
+    /// приложение работает без бейджа, но следит за раскладкой и держит трей.
+    overlay: Option<X11Overlay>,
     config_mtime: Option<SystemTime>,
 }
 
@@ -127,8 +129,7 @@ impl Runtime {
     fn new() -> Result<Self> {
         let mut cfg = Config::load()?;
         let font = renderer::load_font(&cfg.appearance.font_path)?;
-        let overlay = X11Overlay::new(cfg.appearance.width, cfg.appearance.height)?;
-        apply_environment(&mut cfg, &overlay);
+        let overlay = open_overlay(&mut cfg);
         Ok(Self {
             cfg,
             font,
@@ -156,8 +157,7 @@ impl Runtime {
         match Config::load_from(&path) {
             Ok(mut cfg) => {
                 let font = renderer::load_font(&cfg.appearance.font_path)?;
-                let overlay = X11Overlay::new(cfg.appearance.width, cfg.appearance.height)?;
-                apply_environment(&mut cfg, &overlay);
+                let overlay = open_overlay(&mut cfg);
                 self.cfg = cfg;
                 self.font = font;
                 self.overlay = overlay;
@@ -185,6 +185,7 @@ fn config_mtime() -> Option<SystemTime> {
 /// * `pointer` — всегда мышь.
 fn resolve_anchor(
     runtime: &Runtime,
+    overlay: &X11Overlay,
     a11y: &mut Option<a11y::A11y>,
     click: &click::ClickState,
     last_caret: Option<(i16, i16)>,
@@ -219,13 +220,13 @@ fn resolve_anchor(
     }
 
     if mode == Window {
-        if let Some((x, y, w, _h)) = runtime.overlay.active_window_rect() {
+        if let Some((x, y, w, _h)) = overlay.active_window_rect() {
             return Ok((clamp_i16(x + w), clamp_i16(y)));
         }
         log::debug("активное окно неизвестно — откат к курсору мыши");
     }
 
-    runtime.overlay.pointer_position()
+    overlay.pointer_position()
 }
 
 fn clamp_i16(value: i32) -> i16 {
@@ -270,9 +271,11 @@ fn show_badge(
         log::debug("показ отключён из трея");
         return Ok(());
     }
-    if ctx.runtime.cfg.behavior.suppress_fullscreen
-        && ctx.runtime.overlay.active_window_is_fullscreen()
-    {
+    let Some(overlay) = ctx.runtime.overlay.as_ref() else {
+        log::debug("бейдж недоступен: нет X11");
+        return Ok(());
+    };
+    if ctx.runtime.cfg.behavior.suppress_fullscreen && overlay.active_window_is_fullscreen() {
         log::debug("показ подавлен: активно полноэкранное окно");
         return Ok(());
     }
@@ -282,15 +285,36 @@ fn show_badge(
         let monitors = screen::monitors();
         let anchor = match anchor_override {
             Some(anchor) => anchor,
-            None => resolve_anchor(ctx.runtime, ctx.a11y, ctx.click, ctx.last_caret)?,
+            None => resolve_anchor(ctx.runtime, overlay, ctx.a11y, ctx.click, ctx.last_caret)?,
         };
-        *ctx.position = position_for(&ctx.runtime.cfg, anchor, &ctx.runtime.overlay, &monitors);
+        *ctx.position = position_for(&ctx.runtime.cfg, anchor, overlay, &monitors);
     }
     let code = layout::code_for(group, ctx.codes);
     log::debug(&format!("показ: группа {group} -> {code}"));
     ctx.tray.set_layout(&code);
     presenter.show(code);
     Ok(())
+}
+
+/// Создать оверлей, если X11 доступен.
+///
+/// Без X11 (GNOME Wayland без Xwayland) приложение продолжает работать:
+/// раскладка определяется, трей живёт, бейдж просто не показывается.
+fn open_overlay(cfg: &mut Config) -> Option<X11Overlay> {
+    match X11Overlay::new(cfg.appearance.width, cfg.appearance.height) {
+        Ok(overlay) => {
+            apply_environment(cfg, &overlay);
+            Some(overlay)
+        }
+        Err(err) => {
+            log::info(&format!("бейдж недоступен: нет X11 ({err})"));
+            notify::show(
+                "Бейдж недоступен",
+                "Нет X11-сервера (Xwayland не запущен). Раскладка определяется, индикатор не показывается.",
+            );
+            None
+        }
+    }
 }
 
 /// Подстроить конфигурацию под окружение.
@@ -481,13 +505,21 @@ fn run() -> Result<()> {
 
         match presenter.tick() {
             Some(opacity) => {
-                let layers = presenter.layers();
-                let refs: Vec<Layer<'_>> = layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                let pixmap = render_badge(&runtime.cfg.appearance, &runtime.font, &refs, opacity)
-                    .context("не удалось отрисовать бейдж")?;
-                runtime.overlay.draw_at(&pixmap, position.0, position.1)?;
+                if let Some(overlay) = runtime.overlay.as_mut() {
+                    let layers = presenter.layers();
+                    let refs: Vec<Layer<'_>> =
+                        layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
+                    let pixmap =
+                        render_badge(&runtime.cfg.appearance, &runtime.font, &refs, opacity)
+                            .context("не удалось отрисовать бейдж")?;
+                    overlay.draw_at(&pixmap, position.0, position.1)?;
+                }
             }
-            None => runtime.overlay.hide()?,
+            None => {
+                if let Some(overlay) = runtime.overlay.as_mut() {
+                    overlay.hide()?;
+                }
+            }
         }
     }
 
