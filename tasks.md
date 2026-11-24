@@ -431,6 +431,9 @@ dconf/gsettings-монитор) и, для нативного оверлея, la
 - [x] **Alt+Shift в GNOME**: назначается через
   `org.gnome.desktop.wm.keybindings switch-input-source = ['<Alt>Shift_L', '<Alt>Shift_R']`;
   XKB-опция `grp:alt_shift_toggle` на Wayland не работает и только мешает.
+- [x] **Позиция под Wayland**: центр бейджа — в центре экрана (`top_center_anchor`
+  учитывает ширину бейджа и `offset`). Эвристика «курсор над X11-окном» отброшена:
+  `XQueryPointer` видит наше же окно бейджа.
 - [x] Проверено на u24: каждое нажатие Alt+Shift даёт `показ: группа N -> RU/US`.
 
 

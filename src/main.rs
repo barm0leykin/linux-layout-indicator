@@ -76,6 +76,7 @@ impl Overlay {
         }
     }
 
+
     fn root_size(&self) -> (u16, u16) {
         match self {
             Self::Wayland(inner) => inner.root_size(),
@@ -296,19 +297,32 @@ fn resolve_anchor(
         log::debug("активное окно неизвестно — откат к курсору мыши");
     }
 
-    // Wayland: координаты X-указателя недостоверны (Xwayland отдаёт последнюю
-    // известную позицию). В auto-режиме честнее встать по центру сверху.
+    // Wayland: позиция указателя приложениям недоступна (Xwayland отдаёт
+    // последнюю известную точку, которую нельзя отличить от актуальной).
+    // Признак «курсор над X11-окном» тоже негоден: под курсором оказывается
+    // наше же окно бейджа. Поэтому в auto — по центру сверху.
     if wayland_session() && matches!(mode, Auto) {
-        log::debug("Wayland: указатель недостоверен — верх по центру");
-        let (w, _) = overlay.root_size();
-        return Ok((clamp_i16(i32::from(w) / 2), 80));
+        log::debug("Wayland: указатель недоступен — бейдж по центру сверху");
+        return Ok(top_center_anchor(&runtime.cfg, overlay));
     }
 
     overlay.pointer_position().or_else(|err| {
-        let (w, _) = overlay.root_size();
         log::debug(&format!("{err}: привязка к верху по центру"));
-        Ok((clamp_i16(i32::from(w) / 2), 80))
+        Ok(top_center_anchor(&runtime.cfg, overlay))
     })
+}
+
+/// Точка привязки, при которой бейдж окажется **по центру** сверху.
+///
+/// Учитываем смещение `offset` и ширину бейджа: `position_for` прибавит `dx`,
+/// поэтому из центра вычитаем и половину ширины, и `dx`.
+fn top_center_anchor(cfg: &Config, overlay: &Overlay) -> (i16, i16) {
+    let (screen_w, _) = overlay.root_size();
+    let width = cfg.appearance.width as i32;
+    let dx = i32::from(cfg.offset.dx);
+    let dy = i32::from(cfg.offset.dy);
+    let x = (i32::from(screen_w) - width) / 2 - dx;
+    (clamp_i16(x), clamp_i16(80 - dy))
 }
 
 /// Запущены ли мы в Wayland-сессии (нативной или через Xwayland).
