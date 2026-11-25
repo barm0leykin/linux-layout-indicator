@@ -347,6 +347,22 @@ fn wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+/// Экранная точка каретки.
+///
+/// Под Wayland приложение не знает своего положения на экране, поэтому AT-SPI
+/// отдаёт координаты каретки **относительно окна**. Прибавляем позицию активного
+/// окна, которую на KDE сообщает KWin-скрипт. На X11 координаты уже экранные.
+fn caret_point(rect: a11y::Rect) -> (i16, i16) {
+    let (mut x, mut y) = (i32::from(rect.x), i32::from(rect.y));
+    if wayland_session() {
+        if let Some((window_x, window_y, _width, _height)) = focus_kwin::active_window_rect() {
+            x += window_x;
+            y += window_y;
+        }
+    }
+    (clamp_i16(x), clamp_i16(y))
+}
+
 fn clamp_i16(value: i32) -> i16 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
@@ -647,7 +663,7 @@ fn run() -> Result<()> {
             Ok(Ok(Signal::CaretMoved(rect))) => {
                 // Только запоминаем позицию: показ запускается сменой раскладки
                 // или фокусом поля, а не каждым движением каретки.
-                last_caret = Some((clamp_i16(rect.x), clamp_i16(rect.y)));
+                last_caret = Some(caret_point(rect));
                 log::debug(&format!(
                     "каретка сдвинулась: ({}, {})",
                     rect.x, rect.y
@@ -661,7 +677,7 @@ fn run() -> Result<()> {
                     if runtime.cfg.behavior.show_on_focus { "включён" } else { "выключен" }
                 ));
                 if runtime.cfg.behavior.show_on_focus {
-                    let caret = (clamp_i16(rect.x), clamp_i16(rect.y));
+                    let caret = caret_point(rect);
                     last_caret = Some(caret);
                     let anchor = if matches!(
                         runtime.cfg.positioning,
