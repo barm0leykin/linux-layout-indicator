@@ -284,7 +284,9 @@ fn resolve_anchor(
         }
     }
 
-    if matches!(mode, Auto | Click) {
+    // XInput2 видит только X11-окна: под Wayland точка клика недостоверна
+    // (нативные окна событий не дают). Движок отключаем целиком.
+    if matches!(mode, Auto | Click) && !wayland_session() {
         if let Some(position) = click.recent() {
             log::debug(&format!("точка клика: {position:?}"));
             return Ok(position);
@@ -543,8 +545,14 @@ fn run() -> Result<()> {
     // AT-SPI-воркер создаётся только если он реально нужен.
     let mut a11y: Option<a11y::A11y> = None;
     // Точка последнего клика — «простой» движок позиционирования.
+    // Под Wayland он неприменим: XInput2 даёт события только для X11-окон.
     let click_state = click::ClickState::new();
-    {
+    if wayland_session() {
+        log::info("клики: движок недоступен под Wayland (XInput2 не видит нативные окна)");
+        if runtime.cfg.positioning == Positioning::Click {
+            log::info("позиционирование: click недоступен — используется центр сверху");
+        }
+    } else {
         let state = std::sync::Arc::clone(&click_state);
         thread::spawn(move || {
             if let Err(err) = click::watch(state) {
