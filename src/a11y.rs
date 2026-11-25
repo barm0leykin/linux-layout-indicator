@@ -24,6 +24,15 @@ const NODE_BUDGET: usize = 8000;
 /// Сколько ждать весь поиск.
 const SEARCH_TIMEOUT: Duration = Duration::from_millis(800);
 
+/// Подробный лог AT-SPI (`LAYOUT_INDICATOR_A11Y_DEBUG=1`).
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("LAYOUT_INDICATOR_A11Y_DEBUG").is_ok())
+}
+
+/// Бюджет на один узел обхода: зависшее приложение не должно блокировать поиск.
+const NODE_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Прямоугольник в координатах экрана.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -85,12 +94,24 @@ fn worker(rx: mpsc::Receiver<Request>) {
     for request in rx {
         match request {
             Request::CaretRect(reply) => {
+                // Диагностика: LAYOUT_INDICATOR_A11Y_TIMEOUT_MS=8000 увеличивает
+                // бюджет поиска (по умолчанию 800 мс — чтобы не тормозить показ).
+                let budget = std::env::var("LAYOUT_INDICATOR_A11Y_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(SEARCH_TIMEOUT);
                 let rect = runtime.block_on(async {
-                    tokio::time::timeout(SEARCH_TIMEOUT, find_caret(&connection))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(_, _, rect)| rect)
+                    match tokio::time::timeout(budget, find_caret(&connection, None)).await {
+                        Ok(result) => result.map(|(_, _, rect)| rect),
+                        Err(_) => {
+                            crate::log::debug(&format!(
+                                "atspi: поиск каретки прерван по таймауту ({} мс)",
+                                budget.as_millis()
+                            ));
+                            None
+                        }
+                    }
                 });
                 let _ = reply.send(rect);
             }
@@ -112,7 +133,27 @@ fn normalize(rect: &Rect) -> Rect {
     }
 }
 
-async fn find_caret(connection: &AccessibilityConnection) -> Option<(String, String, Rect)> {
+/// Имя приложения AT-SPI по его bus-имени (для фильтра оболочки/панелей).
+async fn application_name(
+    connection: &AccessibilityConnection,
+    destination: &str,
+) -> Option<String> {
+    let root = connection.root_accessible_on_registry().await.ok()?;
+    let children = root.get_children().await.ok()?;
+    for child in children {
+        if child.name().map(|name| name.to_string()).as_deref() != Some(destination) {
+            continue;
+        }
+        let proxy = child.as_accessible_proxy(connection.connection()).await.ok()?;
+        return proxy.name().await.ok();
+    }
+    None
+}
+
+async fn find_caret(
+    connection: &AccessibilityConnection,
+    only_app: Option<String>,
+) -> Option<(String, String, Rect)> {
     let root = match connection.root_accessible_on_registry().await {
         Ok(root) => root,
         Err(err) => {
@@ -129,7 +170,18 @@ async fn find_caret(connection: &AccessibilityConnection) -> Option<(String, Str
     };
     crate::log::debug(&format!("atspi: приложений в реестре: {}", children.len()));
 
-    let mut queue: VecDeque<_> = children.into();
+    // Если известен источник события — обходим только его приложение:
+    // полный реестр (17+ приложений) на каждое событие слишком дорог.
+    let mut queue: VecDeque<_> = children
+        .into_iter()
+        .filter(|child| match &only_app {
+            Some(target) => child
+                .name()
+                .map(|name| name.to_string() == *target)
+                .unwrap_or(false),
+            None => true,
+        })
+        .collect();
     let mut visited = 0usize;
     let mut focused_seen = 0usize;
 
@@ -140,14 +192,21 @@ async fn find_caret(connection: &AccessibilityConnection) -> Option<(String, Str
         }
         visited += 1;
 
-        let Ok(proxy) = object.as_accessible_proxy(connection.connection()).await else {
+        let Ok(Ok(proxy)) = tokio::time::timeout(
+            NODE_TIMEOUT,
+            object.as_accessible_proxy(connection.connection()),
+        )
+        .await
+        else {
             continue;
         };
 
-        if let Ok(state) = proxy.get_state().await {
+        if let Ok(Ok(state)) = tokio::time::timeout(NODE_TIMEOUT, proxy.get_state()).await {
             if state.contains(State::Focused) {
                 focused_seen += 1;
-                if let Some(rect) = caret_of(&proxy).await {
+                if let Ok(Some(rect)) =
+                    tokio::time::timeout(NODE_TIMEOUT, caret_of(&proxy)).await
+                {
                     crate::log::debug(&format!(
                         "atspi: каретка найдена, узлов просмотрено {visited}"
                     ));
@@ -161,7 +220,7 @@ async fn find_caret(connection: &AccessibilityConnection) -> Option<(String, Str
             }
         }
 
-        if let Ok(children) = proxy.get_children().await {
+        if let Ok(Ok(children)) = tokio::time::timeout(NODE_TIMEOUT, proxy.get_children()).await {
             queue.extend(children);
         }
     }
@@ -185,6 +244,11 @@ fn caret_in_subtree<'a>(
 
         if let Some(rect) = caret_of(proxy).await {
             return Some(rect);
+        }
+        if trace() {
+            if let Ok(role) = proxy.get_role_name().await {
+                crate::log::debug(&format!("atspi: узел без каретки: {role}"));
+            }
         }
 
         let Ok(children) = proxy.get_children().await else {
@@ -226,17 +290,44 @@ async fn caret_at(conn: &atspi::zbus::Connection, destination: &str, path: &str)
         .ok()?
         .path(path.to_string())
         .ok()?;
-    let text = builder.build().await.ok()?;
+    let text = match builder.build().await {
+        Ok(text) => text,
+        Err(err) => {
+            if trace() {
+                crate::log::debug(&format!(
+                    "atspi: TextProxy не создан {destination}{path}: {err}"
+                ));
+            }
+            return None;
+        }
+    };
 
-    let offset = text.caret_offset().await.ok()?;
+    let offset = match text.caret_offset().await {
+        Ok(offset) => offset,
+        Err(err) => {
+            if trace() {
+                crate::log::debug(&format!(
+                    "atspi: caret_offset {destination}{path}: {err}"
+                ));
+            }
+            return None;
+        }
+    };
     if offset < 0 {
         return None;
     }
 
-    let (x, y, w, h) = text
-        .get_character_extents(offset, CoordType::Screen)
-        .await
-        .ok()?;
+    let (x, y, w, h) = match text.get_character_extents(offset, CoordType::Screen).await {
+        Ok(extents) => extents,
+        Err(err) => {
+            if trace() {
+                crate::log::debug(&format!(
+                    "atspi: character_extents {destination}{path} offset={offset}: {err}"
+                ));
+            }
+            return None;
+        }
+    };
 
     // Мусорные координаты отбрасываем: у GTK в конце строки ширина 0,
     // у Qt высота 0 — это нормально. Невалидно, когда оба размера неположительные
@@ -299,6 +390,9 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
             // Найденный дорогим обходом текстовый объект запоминаем по приложению.
             let mut cache: std::collections::HashMap<String, (String, String)> =
                 std::collections::HashMap::new();
+            // bus-имя приложения -> человекочитаемое имя (кэш для фильтра оболочки).
+            let mut app_names: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
 
             while let Some(item) = events.next().await {
                 let Ok(event) = item else {
@@ -310,6 +404,11 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                 if state_changed.state != State::Focused || !state_changed.enabled {
                     continue;
                 }
+                crate::log::debug(&format!(
+                    "atspi: focused-событие {} path={}",
+                    state_changed.item.name().map(|n| n.to_string()).unwrap_or_default(),
+                    state_changed.item.path()
+                ));
                 if last.elapsed() < FOCUS_DEBOUNCE {
                     continue;
                 }
@@ -319,6 +418,31 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                     .name()
                     .map(|n| n.to_string())
                     .unwrap_or_default();
+
+                // Оболочка и панели: текстовых полей нет, а обход их дерева
+                // занимает секунды и блокирует обработку следующих событий.
+                let app_name = match app_names.get(&app_key) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let name = application_name(&connection, &app_key)
+                            .await
+                            .unwrap_or_default();
+                        app_names.insert(app_key.clone(), name.clone());
+                        name
+                    }
+                };
+                if trace() {
+                    crate::log::debug(&format!("atspi: приложение {app_key} = {app_name:?}"));
+                }
+                let shell_like = {
+                    let name = app_name.to_ascii_lowercase();
+                    name.contains("gnome-shell")
+                        || name.contains("plasmashell")
+                        || name.contains("kwin")
+                };
+                if shell_like {
+                    continue;
+                }
 
                 // 1. Кэш: тот же текстовый объект в этом приложении.
                 if let Some((destination, path)) = cache.get(&app_key).cloned() {
@@ -342,7 +466,11 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                     crate::log::debug("atspi-событие: объект фокуса недоступен");
                     continue;
                 };
-                if let Some(rect) = caret_in_subtree(&proxy, &mut 400).await {
+                if let Some(rect) = caret_in_subtree(&proxy, &mut 150).await {
+                    crate::log::debug(&format!(
+                        "atspi: каретка в поле ({}, {}) {}x{}",
+                        rect.x, rect.y, rect.w, rect.h
+                    ));
                     last = Instant::now();
                     if tx.send(rect).is_err() {
                         break;
@@ -350,12 +478,16 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                     continue;
                 }
 
-                // 3. Дорогой путь: полный обход дерева (нужен для Qt).
+                // 3. Дорогой путь: обход приложения-источника (нужен для Qt).
                 if !deep_search {
                     crate::log::debug("atspi-событие: фокус не текстовый");
                     continue;
                 }
-                let deep = tokio::time::timeout(DEEP_TIMEOUT, find_caret(&connection)).await;
+                let deep = tokio::time::timeout(
+                    DEEP_TIMEOUT,
+                    find_caret(&connection, Some(app_key.clone())),
+                )
+                .await;
                 match deep {
                     Ok(Some((destination, path, rect))) => {
                         cache.insert(app_key, (destination, path));

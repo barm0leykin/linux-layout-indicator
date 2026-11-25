@@ -636,6 +636,12 @@ fn run() -> Result<()> {
                 }
             }
             Ok(Ok(Signal::FieldFocus(rect))) => {
+                log::debug(&format!(
+                    "фокус поля: каретка ({}, {}), показ {}",
+                    rect.x,
+                    rect.y,
+                    if runtime.cfg.behavior.show_on_focus { "включён" } else { "выключен" }
+                ));
                 if runtime.cfg.behavior.show_on_focus {
                     let caret = (clamp_i16(rect.x), clamp_i16(rect.y));
                     last_caret = Some(caret);
