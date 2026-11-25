@@ -209,6 +209,23 @@ gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
 
 Проверить: `layout-indicator --caret-probe`.
 
+> **Ubuntu 22.04 + Wayland (at-spi2-core 2.44).** Демон `at-spi2-registryd`
+> при автозапуске через D-Bus не получает `DISPLAY` и падает с
+> `Could not open X display` — события фокуса и каретки не приходят.
+> Обход: запустить его вручную в сессии с нужным окружением:
+>
+> ```sh
+> addr=$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+>   --method org.a11y.Bus.GetAddress | sed "s/[(')]//g" | cut -d, -f1)
+> setsid env AT_SPI_BUS_ADDRESS="$addr" DISPLAY=:0 \
+>   XAUTHORITY=$(ls /run/user/$(id -u)/xauth_* 2>/dev/null | head -1) \
+>   /usr/libexec/at-spi2-registryd &
+> ```
+>
+> В Ubuntu 24.04 (at-spi2-core 2.52) проблемы нет. Приложение переподключается
+> к AT-SPI каждые 5 секунд, поэтому после ручного запуска демона достаточно
+> подождать — перезапуск индикатора не нужен.
+
 Если каретку получить не удалось, происходит автоматический откат к курсору мыши.
 Позиция каретки запрашивается только в момент показа — в простое AT-SPI не опрашивается.
 
