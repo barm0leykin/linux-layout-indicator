@@ -363,6 +363,8 @@ pub enum FocusEvent {
     Field(Rect),
     /// Каретка сдвинулась внутри уже сфокусированного поля — только обновить позицию.
     Caret(Rect),
+    /// Фокус ушёл туда, где каретки нет: запомненную позицию нужно сбросить.
+    NoCaret,
 }
 
 pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
@@ -536,7 +538,12 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                             break;
                         }
                     }
-                    _ => crate::log::debug("atspi-событие: фокус не текстовый"),
+                    _ => {
+                        crate::log::debug("atspi-событие: фокус не текстовый");
+                        if tx.send(FocusEvent::NoCaret).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });

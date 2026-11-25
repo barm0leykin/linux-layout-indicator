@@ -503,12 +503,15 @@ enum Signal {
     FieldFocus(a11y::Rect),
     /// Каретка сдвинулась внутри активного поля (AT-SPI `text-caret-moved`).
     CaretMoved(a11y::Rect),
+    /// Фокус в не-текстовом месте: забыть запомненную каретку.
+    CaretLost,
 }
 
 /// Демон: следит за раскладкой и показывает бейдж.
 fn run() -> Result<()> {
     let mut runtime = Runtime::new()?;
-    let mut codes = backend::layout_codes();
+    let codes_source = backend::detect_codes_source();
+    let mut codes = backend::layout_codes_for(codes_source);
     log::info(&format!("раскладки: {codes:?}"));
 
     // Текущая группа нужна и для показа по фокусу окна.
@@ -570,6 +573,7 @@ fn run() -> Result<()> {
                 let signal = match event {
                     a11y::FocusEvent::Field(rect) => Signal::FieldFocus(rect),
                     a11y::FocusEvent::Caret(rect) => Signal::CaretMoved(rect),
+                    a11y::FocusEvent::NoCaret => Signal::CaretLost,
                 };
                 if field_tx.send(Ok(signal)).is_err() {
                     break;
@@ -612,7 +616,7 @@ fn run() -> Result<()> {
             Ok(Ok(Signal::Layout(group))) => {
                 last_group = group;
                 if layouts_refreshed.elapsed() > LAYOUTS_REFRESH {
-                    codes = layout::layout_codes();
+                    codes = backend::layout_codes_for(codes_source);
                     layouts_refreshed = Instant::now();
                 }
                 let mut ctx = BadgeContext {
@@ -659,6 +663,12 @@ fn run() -> Result<()> {
                         }
                     }
                 }
+            }
+            Ok(Ok(Signal::CaretLost)) => {
+                if last_caret.is_some() {
+                    log::debug("каретка: фокус не в текстовом поле — позиция сброшена");
+                }
+                last_caret = None;
             }
             Ok(Ok(Signal::CaretMoved(rect))) => {
                 // Только запоминаем позицию: показ запускается сменой раскладки

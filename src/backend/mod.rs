@@ -44,10 +44,37 @@ pub fn open(kind: BackendKind) -> Result<Box<dyn Backend>> {
 }
 
 /// Коды раскладок: KDE → GNOME → конфигурация XKB.
+/// Откуда взяты коды раскладок: важна стабильность между обновлениями.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodesSource {
+    Kde,
+    Gnome,
+    Xkb,
+}
+
+/// Определить источник один раз при старте.
+pub fn detect_codes_source() -> CodesSource {
+    if kde::layout_codes().is_some() {
+        CodesSource::Kde
+    } else if gnome::layout_codes().is_some() {
+        CodesSource::Gnome
+    } else {
+        CodesSource::Xkb
+    }
+}
+
+/// Коды раскладок из выбранного источника (обновление — только им же).
+pub fn layout_codes_for(source: CodesSource) -> Vec<String> {
+    match source {
+        CodesSource::Kde => kde::layout_codes(),
+        CodesSource::Gnome => gnome::layout_codes(),
+        CodesSource::Xkb => Some(crate::layout::layout_codes()),
+    }
+    .unwrap_or_else(crate::layout::layout_codes)
+}
+
 pub fn layout_codes() -> Vec<String> {
-    kde::layout_codes()
-        .or_else(gnome::layout_codes)
-        .unwrap_or_else(crate::layout::layout_codes)
+    layout_codes_for(detect_codes_source())
 }
 
 /// Смена раскладки: новый индекс группы.
