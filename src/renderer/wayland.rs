@@ -110,14 +110,16 @@ impl WaylandOverlay {
         // Выводы: индекс в state.outputs — user-data привязки.
         let mut state = State::default();
         let mut output_objects: Vec<wl_output::WlOutput> = Vec::new();
+        // ВАЖНО: `GlobalList::bind` привязывает первый глобал с таким интерфейсом,
+        // а `wl_output` — мультиэкземплярный. Поэтому привязываемся по имени.
+        let registry = globals.registry();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
                 let index = state.outputs.len();
                 state.outputs.push(OutputInfo::default());
                 state.configured.push(false);
-                let output: wl_output::WlOutput = globals
-                    .bind(&qh, 1..=4, index)
-                    .context("привязка wl_output")?;
+                let output: wl_output::WlOutput =
+                    registry.bind(global.name, global.version.min(4), &qh, index);
                 output_objects.push(output);
             }
         }
@@ -188,6 +190,13 @@ impl WaylandOverlay {
         // `output_objects` держим в структуре через layer surface (сервер уже знает
         // вывод); прокси можно отпустить, но оставим — это дёшево и безопаснее.
         std::mem::forget(output_objects);
+
+        for (index, output) in state.outputs.iter().enumerate() {
+            crate::log::debug(&format!(
+                "wayland: вывод {index} = {},{} {}x{} scale={}",
+                output.x, output.y, output.width, output.height, output.scale
+            ));
+        }
 
         Ok(Self {
             _connection: connection,
