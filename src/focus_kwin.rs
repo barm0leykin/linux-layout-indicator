@@ -54,6 +54,24 @@ function layoutIndicatorReportState(window) {
     );
 }
 
+function layoutIndicatorReportGeometry(window) {
+    var target = window || layoutIndicatorActiveWindow();
+    if (!target || !target.frameGeometry) {
+        return;
+    }
+    var geometry = target.frameGeometry;
+    callDBus(
+        "org.layoutindicator.Focus",
+        "/Focus",
+        "org.layoutindicator.Focus",
+        "WindowGeometry",
+        geometry.x,
+        geometry.y,
+        geometry.width,
+        geometry.height
+    );
+}
+
 function layoutIndicatorActivated(window) {
     callDBus(
         "org.layoutindicator.Focus",
@@ -62,9 +80,17 @@ function layoutIndicatorActivated(window) {
         "WindowActivated"
     );
     layoutIndicatorReportState(window);
+    layoutIndicatorReportGeometry(window);
 }
 
 function layoutIndicatorTrack(window) {
+    if (window && window.frameGeometryChanged) {
+        window.frameGeometryChanged.connect(function () {
+            if (window === layoutIndicatorActiveWindow()) {
+                layoutIndicatorReportGeometry(window);
+            }
+        });
+    }
     if (!window || !window.fullScreenChanged) {
         return;
     }
@@ -72,6 +98,11 @@ function layoutIndicatorTrack(window) {
         layoutIndicatorReportState(window);
     });
 }
+
+// Первичный отчёт: активное окно уже могло быть в фокусе до загрузки скрипта.
+// Событие WindowActivated здесь не шлём, чтобы не показывать бейдж на старте.
+layoutIndicatorReportGeometry(layoutIndicatorActiveWindow());
+layoutIndicatorReportState(layoutIndicatorActiveWindow());
 
 // KWin 5.25+/6 — windowActivated/windowAdded, KWin 5.x — clientActivated/clientAdded.
 if (workspace.windowActivated) {
@@ -92,6 +123,14 @@ static ACTIVE_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 /// Полноэкранное ли сейчас активное окно (KDE, включая Wayland).
 pub fn active_fullscreen() -> bool {
     ACTIVE_FULLSCREEN.load(Ordering::Relaxed)
+}
+
+/// Геометрия активного окна `(x, y, ширина, высота)` в координатах экрана.
+static ACTIVE_WINDOW_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+/// Геометрия активного окна по данным KWin (KDE, включая Wayland).
+pub fn active_window_rect() -> Option<(i32, i32, i32, i32)> {
+    ACTIVE_WINDOW_RECT.lock().ok().and_then(|rect| *rect)
 }
 
 /// Доступен ли KWin с scripting-интерфейсом (KDE, X11 или Wayland).
@@ -184,6 +223,16 @@ impl FocusService {
     fn window_activated(&self) {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(());
+        }
+    }
+
+    /// Геометрия активного окна (KWin-скрипт).
+    fn window_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if let Ok(mut rect) = ACTIVE_WINDOW_RECT.lock() {
+            *rect = Some((x, y, width, height));
         }
     }
 

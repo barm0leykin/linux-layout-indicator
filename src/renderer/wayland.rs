@@ -4,10 +4,11 @@
 //! Поддерживается KWin, sway/wlroots. **GNOME layer-shell не реализует** —
 //! там остаётся путь через Xwayland.
 //!
-//! Ограничения первой версии:
-//! * позиционирование — относительно одного выбранного вывода (мультимонитор
-//!   на Wayland пока не поддержан);
-//! * позиция указателя недоступна (протокола нет) — привязка только по каретке.
+//! Поверхность создаётся **для каждого вывода**: бейдж рисуется на том мониторе,
+//! в координатах которого оказалась точка привязки (каретка / активное окно).
+//!
+//! Позиция указателя под Wayland недоступна (протокола нет) — привязка идёт
+//! по каретке (AT-SPI) или по геометрии активного окна (KWin-скрипт).
 
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -44,28 +45,51 @@ impl Default for OutputInfo {
     }
 }
 
+impl OutputInfo {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
+    }
+}
+
+/// Поверхность бейджа на конкретном выводе.
+struct OutputSurface {
+    surface: wl_surface::WlSurface,
+    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    buffer: Option<wl_buffer::WlBuffer>,
+    _file: Option<File>,
+    mmap: Option<MmapMut>,
+    /// Композитор прислал configure — можно привязывать буфер.
+    configured: bool,
+    /// Буфер сейчас непрозрачный (виден).
+    visible: bool,
+    scale: i32,
+    width: u32,
+    height: u32,
+}
+
+impl OutputSurface {
+    fn buffer_size(&self) -> (u32, u32) {
+        let scale = self.scale.max(1) as u32;
+        (self.width * scale, self.height * scale)
+    }
+}
+
 pub struct WaylandOverlay {
     _connection: Connection,
     queue: EventQueue<State>,
     state: State,
-    surface: wl_surface::WlSurface,
-    layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     shm: wl_shm::WlShm,
-    buffer: Option<wl_buffer::WlBuffer>,
-    _file: Option<File>,
-    mmap: Option<MmapMut>,
-    width: u32,
-    height: u32,
-    /// Масштаб вывода: буфер рисуется в `scale` раз крупнее логического размера.
-    scale: i32,
-    /// Видим ли буфер сейчас (поверхность при этом остаётся смонтированной).
-    visible: bool,
+    /// По одной поверхности на вывод; индекс совпадает с `state.outputs`.
+    surfaces: Vec<OutputSurface>,
+    /// На каком выводе бейдж виден сейчас.
+    shown_on: Option<usize>,
 }
 
 #[derive(Default)]
 struct State {
     outputs: Vec<OutputInfo>,
-    configured: bool,
+    /// `true` для выводов, приславших configure.
+    configured: Vec<bool>,
 }
 
 impl WaylandOverlay {
@@ -83,106 +107,133 @@ impl WaylandOverlay {
             .bind(&qh, 1..=4, ())
             .context("zwlr_layer_shell_v1 не поддерживается композитором")?;
 
-        // Выводы: индекс в state.outputs — это user-data привязки.
+        // Выводы: индекс в state.outputs — user-data привязки.
         let mut state = State::default();
         let mut output_objects: Vec<wl_output::WlOutput> = Vec::new();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
                 let index = state.outputs.len();
                 state.outputs.push(OutputInfo::default());
+                state.configured.push(false);
                 let output: wl_output::WlOutput = globals
                     .bind(&qh, 1..=4, index)
                     .context("привязка wl_output")?;
                 output_objects.push(output);
             }
         }
+        if output_objects.is_empty() {
+            bail!("композитор не сообщил ни одного вывода");
+        }
         queue.roundtrip(&mut state).context("roundtrip: выводы")?;
 
-        let primary = output_objects.first();
-        let scale = state
-            .outputs
-            .first()
-            .map(|o| o.scale)
-            .unwrap_or(1)
-            .clamp(1, 4);
-        let surface = compositor.create_surface(&qh, ());
-        surface.set_buffer_scale(scale);
+        // Поверхность на каждый вывод.
+        let mut surfaces = Vec::with_capacity(output_objects.len());
+        for (index, output) in output_objects.iter().enumerate() {
+            let info = state.outputs[index];
+            let scale = info.scale.clamp(1, 4);
+            let surface = compositor.create_surface(&qh, index);
+            surface.set_buffer_scale(scale);
 
-        // Пустая область ввода: клики проходят сквозь.
-        let region: wl_region::WlRegion = compositor.create_region(&qh, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
+            // Пустая область ввода: клики проходят сквозь.
+            let region: wl_region::WlRegion = compositor.create_region(&qh, ());
+            surface.set_input_region(Some(&region));
+            region.destroy();
 
-        let layer = layer_shell.get_layer_surface(
-            &surface,
-            primary,
-            zwlr_layer_shell_v1::Layer::Overlay,
-            "layout-indicator".to_string(),
-            &qh,
-            (),
-        );
-        layer.set_anchor(
-            zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
-        );
-        layer.set_size(width, height);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
-        surface.commit();
+            let layer = layer_shell.get_layer_surface(
+                &surface,
+                Some(output),
+                zwlr_layer_shell_v1::Layer::Overlay,
+                "layout-indicator".to_string(),
+                &qh,
+                index,
+            );
+            layer.set_anchor(
+                zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left,
+            );
+            layer.set_size(width, height);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+            surface.commit();
 
-        // Ждём configure — без него нельзя приложить буфер.
-        for _ in 0..10 {
-            if state.configured {
+            surfaces.push(OutputSurface {
+                surface,
+                layer,
+                buffer: None,
+                _file: None,
+                mmap: None,
+                configured: false,
+                visible: false,
+                scale,
+                width,
+                height,
+            });
+        }
+
+        // Ждём configure: без него нельзя приложить буфер.
+        for _ in 0..20 {
+            if state.configured.iter().all(|ready| *ready) {
                 break;
             }
             queue
                 .roundtrip(&mut state)
                 .context("roundtrip: configure")?;
         }
-        if !state.configured {
-            bail!("композитор не прислал configure для layer-surface");
+        for (index, surface) in surfaces.iter_mut().enumerate() {
+            surface.configured = state.configured.get(index).copied().unwrap_or(false);
         }
+        if !surfaces.iter().any(|surface| surface.configured) {
+            bail!("композитор не прислал configure ни для одного вывода");
+        }
+
+        // `output_objects` держим в структуре через layer surface (сервер уже знает
+        // вывод); прокси можно отпустить, но оставим — это дёшево и безопаснее.
+        std::mem::forget(output_objects);
 
         Ok(Self {
             _connection: connection,
             queue,
             state,
-            surface,
-            layer,
             shm,
-            buffer: None,
-            _file: None,
-            mmap: None,
-            width,
-            height,
-            scale,
-            visible: false,
+            surfaces,
+            shown_on: None,
         })
     }
 
     /// Показать буфер в точке экрана (`x`, `y`).
     ///
     /// Логический размер поверхности — `width`×`height`, буфер — в `scale` раз
-    /// крупнее (HiDPI).
+    /// крупнее (HiDPI). Вывод выбирается по точке.
     pub fn draw_at(&mut self, pixmap: &Pixmap, x: i16, y: i16) -> Result<()> {
-        let (bw, bh) = self.buffer_size();
-        if pixmap.width() != bw || pixmap.height() != bh {
-            bail!("размер буфера не совпадает с размером поверхности");
-        }
-        let output = self.state.outputs.first().copied().unwrap_or_default();
-
-        // Маргины считаются от края вывода (якорь Top|Left).
-        let dx = (i32::from(x) - output.x).max(0);
-        let dy = (i32::from(y) - output.y).max(0);
-        // set_margin(top, right, bottom, left)
-        self.layer.set_margin(dy, 0, 0, dx);
-
         // Читаем и разбираем события. Важно именно `read()`: `dispatch_pending`
         // обрабатывает только уже прочитанное, и без чтения сокета очередь
         // переполняется — композитор закрывает соединение (Broken pipe).
         self.pump()?;
 
-        self.ensure_buffer()?;
-        if let Some(mmap) = self.mmap.as_mut() {
+        let index = self.output_index_at(i32::from(x), i32::from(y));
+        let info = self.state.outputs[index];
+
+        // Убираем бейдж с предыдущего вывода, чтобы не висел дубль.
+        if let Some(previous) = self.shown_on {
+            if previous != index {
+                self.hide_surface(previous)?;
+            }
+        }
+
+        let qh = self.queue.handle();
+        ensure_buffer(&self.shm, &qh, &mut self.surfaces[index])?;
+        let surface = &mut self.surfaces[index];
+
+        let (bw, bh) = surface.buffer_size();
+        if pixmap.width() != bw || pixmap.height() != bh {
+            bail!("размер буфера не совпадает с размером поверхности");
+        }
+
+        // Маргины считаются от края вывода (якорь Top|Left).
+        let dx = (i32::from(x) - info.x).max(0);
+        let dy = (i32::from(y) - info.y).max(0);
+        surface.layer.set_margin(dy, 0, 0, dx);
+
+        if let Some(mmap) = surface.mmap.as_mut() {
             // tiny-skia: premultiplied RGBA; Wayland ARGB8888 на LE — BGRA.
             let src = pixmap.data();
             for (dst, px) in mmap.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
@@ -192,42 +243,55 @@ impl WaylandOverlay {
                 dst[3] = px[3];
             }
         }
+        if let Some(buffer) = &surface.buffer {
+            surface.surface.attach(Some(buffer), 0, 0);
+            surface
+                .surface
+                .damage_buffer(0, 0, bw as i32, bh as i32);
+            surface.surface.commit();
+            surface.visible = true;
+        }
+        self.shown_on = Some(index);
 
-        if let Some(buffer) = &self.buffer {
-            self.surface.attach(Some(buffer), 0, 0);
-            self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
-            self.surface.commit();
-            self.visible = true;
-        }
-        if let Err(err) = self.queue.flush() {
-            // Если композитор закрыл соединение с ошибкой протокола, сообщение
-            // лежит в очереди на чтение — достанем его для диагностики.
-            let pending = self.queue.dispatch_pending(&mut self.state);
-            bail!("flush Wayland: {err}; ответ композитора: {pending:?}");
-        }
+        self.flush()?;
         Ok(())
     }
 
-    /// Скрыть поверхность.
+    /// Скрыть бейдж.
     pub fn hide(&mut self) -> Result<()> {
         self.pump()?;
-        if !self.visible {
+        if let Some(index) = self.shown_on.take() {
+            self.hide_surface(index)?;
+        }
+        self.flush()?;
+        Ok(())
+    }
+
+    /// Спрятать поверхность конкретного вывода.
+    ///
+    /// Поверхность **не размонтируем** (`attach(null)`): KWin в этом случае
+    /// требует нового `configure` перед следующей привязкой буфера и рвёт
+    /// соединение с ошибкой «buffer attached prior to the first configure».
+    /// Вместо этого заливаем буфер прозрачным — снаружи разницы нет.
+    fn hide_surface(&mut self, index: usize) -> Result<()> {
+        let Some(surface) = self.surfaces.get_mut(index) else {
+            return Ok(());
+        };
+        if !surface.visible {
             return Ok(());
         }
-        // Поверхность не размонтируем (`attach(null)`): KWin после этого требует
-        // нового `configure` и рвёт соединение с ошибкой «buffer attached prior
-        // to the first configure». Заливаем буфер прозрачным — снаружи разницы нет.
-        if let Some(mmap) = self.mmap.as_mut() {
+        if let Some(mmap) = surface.mmap.as_mut() {
             mmap.fill(0);
         }
-        if let Some(buffer) = &self.buffer {
-            let (bw, bh) = self.buffer_size();
-            self.surface.attach(Some(buffer), 0, 0);
-            self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
-            self.surface.commit();
+        if let Some(buffer) = &surface.buffer {
+            let (bw, bh) = surface.buffer_size();
+            surface.surface.attach(Some(buffer), 0, 0);
+            surface
+                .surface
+                .damage_buffer(0, 0, bw as i32, bh as i32);
+            surface.surface.commit();
         }
-        self.visible = false;
-        self.queue.flush().context("flush Wayland")?;
+        surface.visible = false;
         Ok(())
     }
 
@@ -236,16 +300,67 @@ impl WaylandOverlay {
     }
 
     pub fn root_size(&self) -> (u16, u16) {
-        let output = self.state.outputs.first().copied().unwrap_or_default();
-        (output.width.max(0) as u16, output.height.max(0) as u16)
+        // Виртуальный прямоугольник, покрывающий все выводы.
+        let (mut right, mut bottom) = (0, 0);
+        for output in &self.state.outputs {
+            right = right.max(output.x + output.width);
+            bottom = bottom.max(output.y + output.height);
+        }
+        (right.max(0) as u16, bottom.max(0) as u16)
     }
 
+    /// Границы вывода, в который попадает точка (для клампинга бейджа).
+    pub fn output_bounds_at(&self, x: i16, y: i16) -> Option<(i32, i32, i32, i32)> {
+        let (x, y) = (i32::from(x), i32::from(y));
+        let index = self.output_index_at(x, y);
+        self.state
+            .outputs
+            .get(index)
+            .map(|o| (o.x, o.y, o.x + o.width, o.y + o.height))
+    }
+
+    /// Масштаб вывода, в который попадает точка.
+    pub fn scale_at(&self, x: i16, y: i16) -> u32 {
+        let index = self.output_index_at(i32::from(x), i32::from(y));
+        self.state
+            .outputs
+            .get(index)
+            .map(|o| o.scale.max(1) as u32)
+            .unwrap_or(1)
+    }
+
+    /// Полноэкранность на уровне протокола недоступна — данные даёт KWin-скрипт.
     pub fn active_window_is_fullscreen(&self) -> bool {
         false
     }
 
+    /// Геометрия активного окна — из KWin-скрипта, не из оверлея.
     pub fn active_window_rect(&self) -> Option<(i32, i32, i32, i32)> {
         None
+    }
+
+    fn output_index_at(&self, x: i32, y: i32) -> usize {
+        self.state
+            .outputs
+            .iter()
+            .position(|output| output.contains(x, y))
+            .unwrap_or_else(|| {
+                // Точка вне всех выводов — берём первый сконфигурированный.
+                self.surfaces
+                    .iter()
+                    .position(|surface| surface.configured)
+                    .unwrap_or(0)
+            })
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Err(err) = self.queue.flush() {
+            // Если композитор закрыл соединение с ошибкой протокола, сообщение
+            // лежит в очереди на чтение — достанем его для диагностики.
+            let pending = self.queue.dispatch_pending(&mut self.state);
+            bail!("flush Wayland: {err}; ответ композитора: {pending:?}");
+        }
+        Ok(())
     }
 
     /// Прочитать доступные события из сокета и разобрать их.
@@ -260,64 +375,54 @@ impl WaylandOverlay {
             .map_err(|e| anyhow::anyhow!("dispatch Wayland: {e}"))?;
         Ok(())
     }
+}
 
-    /// Размер буфера в физических пикселях.
-    fn buffer_size(&self) -> (u32, u32) {
-        let scale = self.scale.max(1) as u32;
-        (self.width * scale, self.height * scale)
+/// Создать буфер для поверхности (один раз).
+fn ensure_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    surface: &mut OutputSurface,
+) -> Result<()> {
+    if surface.buffer.is_some() {
+        return Ok(());
     }
+    let (bw, bh) = surface.buffer_size();
+    let stride = bw * 4;
+    let size = (stride * bh) as usize;
 
-    /// Масштаб вывода (1 — обычный, 2 — HiDPI).
-    pub fn scale(&self) -> u32 {
-        self.scale.max(1) as u32
-    }
-
-    fn ensure_buffer(&mut self) -> Result<()> {
-        if self.buffer.is_some() {
-            return Ok(());
+    // memfd: разделяемая память без временных файлов.
+    let fd: OwnedFd = unsafe {
+        let raw = libc::memfd_create(c"layout-indicator".as_ptr(), libc::MFD_CLOEXEC);
+        if raw < 0 {
+            bail!("memfd_create не удался");
         }
-
-        let (bw, bh) = self.buffer_size();
-        let stride = bw * 4;
-        let size = (stride * bh) as usize;
-
-        // memfd: разделяемая память без временных файлов.
-        let fd: OwnedFd = unsafe {
-            let raw = libc::memfd_create(c"layout-indicator".as_ptr(), libc::MFD_CLOEXEC);
-            if raw < 0 {
-                bail!("memfd_create не удался");
-            }
-            OwnedFd::from_raw_fd(raw)
-        };
-        unsafe {
-            if libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) != 0 {
-                bail!("ftruncate не удался");
-            }
+        OwnedFd::from_raw_fd(raw)
+    };
+    unsafe {
+        if libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) != 0 {
+            bail!("ftruncate не удался");
         }
-
-        let file = File::from(fd);
-        let mmap = unsafe { MmapMut::map_mut(&file) }.context("mmap shm-буфера")?;
-
-        let qh: QueueHandle<State> = self.queue.handle();
-        let pool = self
-            .shm
-            .create_pool(file.as_fd(), size as i32, &qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            bw as i32,
-            bh as i32,
-            stride as i32,
-            wl_shm::Format::Argb8888,
-            &qh,
-            (),
-        );
-        pool.destroy();
-
-        self.buffer = Some(buffer);
-        self.mmap = Some(mmap);
-        self._file = Some(file);
-        Ok(())
     }
+
+    let file = File::from(fd);
+    let mmap = unsafe { MmapMut::map_mut(&file) }.context("mmap shm-буфера")?;
+
+    let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        bw as i32,
+        bh as i32,
+        stride as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    pool.destroy();
+
+    surface.buffer = Some(buffer);
+    surface.mmap = Some(mmap);
+    surface._file = Some(file);
+    Ok(())
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -380,12 +485,12 @@ impl Dispatch<wl_region::WlRegion, ()> for State {
     }
 }
 
-impl Dispatch<wl_surface::WlSurface, ()> for State {
+impl Dispatch<wl_surface::WlSurface, usize> for State {
     fn event(
         _: &mut Self,
         _: &wl_surface::WlSurface,
         _: wl_surface::Event,
-        _: &(),
+        _: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -444,19 +549,21 @@ impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for State {
     }
 }
 
-impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, usize> for State {
     fn event(
         state: &mut Self,
         layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
-        _: &(),
+        index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
                 layer.ack_configure(serial);
-                state.configured = true;
+                if let Some(flag) = state.configured.get_mut(*index) {
+                    *flag = true;
+                }
             }
             zwlr_layer_surface_v1::Event::Closed => {}
             _ => {}

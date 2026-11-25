@@ -99,11 +99,19 @@ impl Overlay {
         }
     }
 
-    /// Масштаб вывода: на X11 масштабирует сервер, на Wayland рисуем сами.
-    fn scale(&self) -> u32 {
+    /// Масштаб вывода в точке: на X11 масштабирует сервер, на Wayland рисуем сами.
+    fn scale_at(&self, x: i16, y: i16) -> u32 {
         match self {
-            Self::Wayland(inner) => inner.scale(),
+            Self::Wayland(inner) => inner.scale_at(x, y),
             Self::X11(_) => 1,
+        }
+    }
+
+    /// Границы вывода под точкой: на Wayland — из протокола, на X11 — xrandr.
+    fn bounds_at(&self, x: i16, y: i16) -> Option<(i32, i32, i32, i32)> {
+        match self {
+            Self::Wayland(inner) => inner.output_bounds_at(x, y),
+            Self::X11(_) => None,
         }
     }
 
@@ -305,6 +313,12 @@ fn resolve_anchor(
     // Признак «курсор над X11-окном» тоже негоден: под курсором оказывается
     // наше же окно бейджа. Поэтому в auto — по центру сверху.
     if wayland_session() && matches!(mode, Auto) {
+        // Геометрия активного окна приходит из KWin-скрипта: бейдж появляется
+        // на том мониторе, где окно, — у его верхней кромки.
+        if let Some((x, y, width, _height)) = focus_kwin::active_window_rect() {
+            log::debug(&format!("Wayland: активное окно {x},{y} {width}px"));
+            return Ok((clamp_i16(x + width / 2), clamp_i16(y + 48)));
+        }
         log::debug("Wayland: указатель недоступен — бейдж по центру сверху");
         return Ok(top_center_anchor(&runtime.cfg, overlay));
     }
@@ -668,7 +682,7 @@ fn run() -> Result<()> {
                     let layers = presenter.layers();
                     let refs: Vec<Layer<'_>> =
                         layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                    let style = runtime.cfg.appearance.scaled(overlay.scale() as f32);
+                    let style = runtime.cfg.appearance.scaled(overlay.scale_at(position.0, position.1) as f32);
                     let pixmap = render_badge(&style, &runtime.font, &refs, opacity)
                         .context("не удалось отрисовать бейдж")?;
                     overlay.draw_at(&pixmap, position.0, position.1)?;
@@ -762,7 +776,7 @@ fn demo(text: &str) -> Result<()> {
             Some(opacity) => {
                 let layers = presenter.layers();
                 let refs: Vec<Layer<'_>> = layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                let style = cfg.appearance.scaled(overlay.scale() as f32);
+                let style = cfg.appearance.scaled(overlay.scale_at(position.0, position.1) as f32);
                 let pixmap = render_badge(&style, &font, &refs, opacity)
                     .context("не удалось отрисовать бейдж")?;
                 overlay.draw_at(&pixmap, position.0, position.1)?;
@@ -815,8 +829,11 @@ fn position_for(
     let (px, py) = (i32::from(anchor.0), i32::from(anchor.1));
 
     // Границы: монитор под точкой привязки, иначе весь корневой экран.
-    let bounds = screen::monitor_at(monitors, px, py)
-        .map(|m| (m.x, m.y, m.right(), m.bottom()))
+    let bounds = overlay
+        .bounds_at(anchor.0, anchor.1)
+        .or_else(|| {
+            screen::monitor_at(monitors, px, py).map(|m| (m.x, m.y, m.right(), m.bottom()))
+        })
         .unwrap_or_else(|| {
             let (sw, sh) = overlay.root_size();
             (0, 0, i32::from(sw), i32::from(sh))
