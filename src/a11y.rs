@@ -32,6 +32,9 @@ fn trace() -> bool {
 /// Бюджет на один узел обхода: зависшее приложение не должно блокировать поиск.
 const NODE_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// Пауза перед переподключением к AT-SPI (шина может перезапускаться).
+const A11Y_RETRY: Duration = Duration::from_secs(5);
+
 /// Не чаще раза в 100 мс обновляем позицию каретки по `text-caret-moved`.
 const CARET_THROTTLE: Duration = Duration::from_millis(100);
 
@@ -381,11 +384,15 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
         };
 
         runtime.block_on(async move {
+            // AT-SPI может отвалиться (демон шины перезапускается, accessibility
+            // включают позже) — переподключаемся, а не умираем тихо.
+            loop {
             let connection = match AccessibilityConnection::new().await {
                 Ok(connection) => connection,
                 Err(err) => {
                     crate::log::debug(&format!("atspi-события: нет соединения: {err}"));
-                    return;
+                    tokio::time::sleep(A11Y_RETRY).await;
+                    continue;
                 }
             };
 
@@ -393,7 +400,8 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                 crate::log::debug(&format!(
                     "atspi-события: подписка не удалась (accessibility выключена?): {err}"
                 ));
-                return;
+                tokio::time::sleep(A11Y_RETRY).await;
+                continue;
             }
             crate::log::debug("atspi-события: подписка на фокус активна");
 
@@ -545,6 +553,11 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                         }
                     }
                 }
+            }
+
+            // Поток событий закончился (шина/демон умерли) — переподключаемся.
+            crate::log::debug("atspi-события: поток прерван, переподключение");
+            tokio::time::sleep(A11Y_RETRY).await;
             }
         });
     });
