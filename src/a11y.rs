@@ -13,7 +13,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use atspi::events::ObjectEvents;
-use atspi::events::object::StateChangedEvent;
 use atspi::proxy::accessible::ObjectRefExt;
 use atspi::{AccessibilityConnection, CoordType, State};
 use futures_util::StreamExt;
@@ -32,6 +31,9 @@ fn trace() -> bool {
 
 /// Бюджет на один узел обхода: зависшее приложение не должно блокировать поиск.
 const NODE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Не чаще раза в 100 мс обновляем позицию каретки по `text-caret-moved`.
+const CARET_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Прямоугольник в координатах экрана.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,7 +356,16 @@ const DEEP_TIMEOUT: Duration = Duration::from_millis(6000);
 ///
 /// Требует включённой accessibility; при её отсутствии подписка не удастся,
 /// и функция просто завершится.
-pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
+/// События, которые слушатель отдаёт главному циклу.
+#[derive(Debug, Clone, Copy)]
+pub enum FocusEvent {
+    /// Фокус попал в текстовое поле — можно показать бейдж у каретки.
+    Field(Rect),
+    /// Каретка сдвинулась внутри уже сфокусированного поля — только обновить позицию.
+    Caret(Rect),
+}
+
+pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -387,6 +398,8 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
             let stream = connection.event_stream();
             let mut events = std::pin::pin!(stream);
             let mut last = Instant::now() - FOCUS_DEBOUNCE;
+            // Троттлинг обновлений каретки: события идут на каждое нажатие.
+            let mut caret_last = Instant::now() - CARET_THROTTLE;
             // Найденный дорогим обходом текстовый объект запоминаем по приложению.
             let mut cache: std::collections::HashMap<String, (String, String)> =
                 std::collections::HashMap::new();
@@ -398,7 +411,34 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                 let Ok(event) = item else {
                     continue;
                 };
-                let Ok(state_changed) = StateChangedEvent::try_from(event) else {
+                let Ok(object_event) = ObjectEvents::try_from(event) else {
+                    continue;
+                };
+
+                // Каретка сдвинулась внутри активного поля (клик/набор текста):
+                // обновляем позицию, но бейдж не показываем.
+                if let ObjectEvents::TextCaretMoved(caret) = &object_event {
+                    if caret_last.elapsed() < CARET_THROTTLE {
+                        continue;
+                    }
+                    let destination = caret
+                        .item
+                        .name()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default();
+                    let path = caret.item.path().to_string();
+                    if let Some(rect) =
+                        caret_at(connection.connection(), &destination, &path).await
+                    {
+                        caret_last = Instant::now();
+                        if tx.send(FocusEvent::Caret(rect)).is_err() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let ObjectEvents::StateChanged(state_changed) = object_event else {
                     continue;
                 };
                 if state_changed.state != State::Focused || !state_changed.enabled {
@@ -449,7 +489,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                     if let Some(rect) = caret_at(connection.connection(), &destination, &path).await
                     {
                         last = Instant::now();
-                        if tx.send(rect).is_err() {
+                        if tx.send(FocusEvent::Field(rect)).is_err() {
                             break;
                         }
                         continue;
@@ -472,7 +512,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                         rect.x, rect.y, rect.w, rect.h
                     ));
                     last = Instant::now();
-                    if tx.send(rect).is_err() {
+                    if tx.send(FocusEvent::Field(rect)).is_err() {
                         break;
                     }
                     continue;
@@ -492,7 +532,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<Rect>, deep_search: bool) {
                     Ok(Some((destination, path, rect))) => {
                         cache.insert(app_key, (destination, path));
                         last = Instant::now();
-                        if tx.send(rect).is_err() {
+                        if tx.send(FocusEvent::Field(rect)).is_err() {
                             break;
                         }
                     }

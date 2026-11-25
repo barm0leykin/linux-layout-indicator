@@ -410,7 +410,10 @@ fn show_badge(
         *ctx.position = position_for(&ctx.runtime.cfg, anchor, overlay, &monitors);
     }
     let code = layout::code_for(group, ctx.codes);
-    log::debug(&format!("показ: группа {group} -> {code}"));
+    log::debug(&format!(
+        "показ: группа {group} -> {code} в ({}, {})",
+        ctx.position.0, ctx.position.1
+    ));
     ctx.tray.set_layout(&code);
     presenter.show(code);
     Ok(())
@@ -482,6 +485,8 @@ enum Signal {
     Focus,
     /// Текстовое поле получило фокус (AT-SPI); внутри — позиция каретки.
     FieldFocus(a11y::Rect),
+    /// Каретка сдвинулась внутри активного поля (AT-SPI `text-caret-moved`).
+    CaretMoved(a11y::Rect),
 }
 
 /// Демон: следит за раскладкой и показывает бейдж.
@@ -545,8 +550,12 @@ fn run() -> Result<()> {
         thread::spawn(move || {
             let (inner_tx, inner_rx) = mpsc::channel();
             a11y::spawn_focus_listener(inner_tx, deep_search);
-            while let Ok(rect) = inner_rx.recv() {
-                if field_tx.send(Ok(Signal::FieldFocus(rect))).is_err() {
+            while let Ok(event) = inner_rx.recv() {
+                let signal = match event {
+                    a11y::FocusEvent::Field(rect) => Signal::FieldFocus(rect),
+                    a11y::FocusEvent::Caret(rect) => Signal::CaretMoved(rect),
+                };
+                if field_tx.send(Ok(signal)).is_err() {
                     break;
                 }
             }
@@ -634,6 +643,15 @@ fn run() -> Result<()> {
                         }
                     }
                 }
+            }
+            Ok(Ok(Signal::CaretMoved(rect))) => {
+                // Только запоминаем позицию: показ запускается сменой раскладки
+                // или фокусом поля, а не каждым движением каретки.
+                last_caret = Some((clamp_i16(rect.x), clamp_i16(rect.y)));
+                log::debug(&format!(
+                    "каретка сдвинулась: ({}, {})",
+                    rect.x, rect.y
+                ));
             }
             Ok(Ok(Signal::FieldFocus(rect))) => {
                 log::debug(&format!(
