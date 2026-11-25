@@ -58,7 +58,8 @@ pub struct WaylandOverlay {
     height: u32,
     /// Масштаб вывода: буфер рисуется в `scale` раз крупнее логического размера.
     scale: i32,
-    mapped: bool,
+    /// Видим ли буфер сейчас (поверхность при этом остаётся смонтированной).
+    visible: bool,
 }
 
 #[derive(Default)]
@@ -154,7 +155,7 @@ impl WaylandOverlay {
             width,
             height,
             scale,
-            mapped: false,
+            visible: false,
         })
     }
 
@@ -175,11 +176,10 @@ impl WaylandOverlay {
         // set_margin(top, right, bottom, left)
         self.layer.set_margin(dy, 0, 0, dx);
 
-        // Не блокируясь, обрабатываем накопленные события (Release, Configure, Closed) —
-        // иначе очередь растёт, а повторное использование буфера становится небезопасным.
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|e| anyhow::anyhow!("dispatch Wayland: {e}"))?;
+        // Читаем и разбираем события. Важно именно `read()`: `dispatch_pending`
+        // обрабатывает только уже прочитанное, и без чтения сокета очередь
+        // переполняется — композитор закрывает соединение (Broken pipe).
+        self.pump()?;
 
         self.ensure_buffer()?;
         if let Some(mmap) = self.mmap.as_mut() {
@@ -197,19 +197,36 @@ impl WaylandOverlay {
             self.surface.attach(Some(buffer), 0, 0);
             self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
             self.surface.commit();
-            self.mapped = true;
+            self.visible = true;
         }
-        self.queue.flush().context("flush Wayland")?;
+        if let Err(err) = self.queue.flush() {
+            // Если композитор закрыл соединение с ошибкой протокола, сообщение
+            // лежит в очереди на чтение — достанем его для диагностики.
+            let pending = self.queue.dispatch_pending(&mut self.state);
+            bail!("flush Wayland: {err}; ответ композитора: {pending:?}");
+        }
         Ok(())
     }
 
     /// Скрыть поверхность.
     pub fn hide(&mut self) -> Result<()> {
-        if self.mapped {
-            self.surface.attach(None, 0, 0);
-            self.surface.commit();
-            self.mapped = false;
+        self.pump()?;
+        if !self.visible {
+            return Ok(());
         }
+        // Поверхность не размонтируем (`attach(null)`): KWin после этого требует
+        // нового `configure` и рвёт соединение с ошибкой «buffer attached prior
+        // to the first configure». Заливаем буфер прозрачным — снаружи разницы нет.
+        if let Some(mmap) = self.mmap.as_mut() {
+            mmap.fill(0);
+        }
+        if let Some(buffer) = &self.buffer {
+            let (bw, bh) = self.buffer_size();
+            self.surface.attach(Some(buffer), 0, 0);
+            self.surface.damage_buffer(0, 0, bw as i32, bh as i32);
+            self.surface.commit();
+        }
+        self.visible = false;
         self.queue.flush().context("flush Wayland")?;
         Ok(())
     }
@@ -229,6 +246,19 @@ impl WaylandOverlay {
 
     pub fn active_window_rect(&self) -> Option<(i32, i32, i32, i32)> {
         None
+    }
+
+    /// Прочитать доступные события из сокета и разобрать их.
+    ///
+    /// `read()` не блокирует: если событий нет, вернётся `WouldBlock` — это норма.
+    fn pump(&mut self) -> Result<()> {
+        if let Some(guard) = self.queue.prepare_read() {
+            let _ = guard.read();
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| anyhow::anyhow!("dispatch Wayland: {e}"))?;
+        Ok(())
     }
 
     /// Размер буфера в физических пикселях.
