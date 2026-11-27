@@ -499,12 +499,12 @@ enum Signal {
     Layout(u8),
     /// Сменилось активное окно (для `show_on_focus`).
     Focus,
-    /// Текстовое поле получило фокус (AT-SPI); внутри — позиция каретки.
-    FieldFocus(a11y::Rect),
+    /// Текстовое поле получило фокус (AT-SPI): позиция каретки и приложение.
+    FieldFocus(a11y::Rect, String),
     /// Каретка сдвинулась внутри активного поля (AT-SPI `text-caret-moved`).
-    CaretMoved(a11y::Rect),
-    /// Фокус в не-текстовом месте: забыть запомненную каретку.
-    CaretLost,
+    CaretMoved(a11y::Rect, String),
+    /// Фокус в не-текстовом месте (приложение — второй элемент).
+    CaretLost(String),
 }
 
 /// Демон: следит за раскладкой и показывает бейдж.
@@ -571,9 +571,9 @@ fn run() -> Result<()> {
             a11y::spawn_focus_listener(inner_tx, deep_search);
             while let Ok(event) = inner_rx.recv() {
                 let signal = match event {
-                    a11y::FocusEvent::Field(rect) => Signal::FieldFocus(rect),
-                    a11y::FocusEvent::Caret(rect) => Signal::CaretMoved(rect),
-                    a11y::FocusEvent::NoCaret => Signal::CaretLost,
+                    a11y::FocusEvent::Field(rect, app) => Signal::FieldFocus(rect, app),
+                    a11y::FocusEvent::Caret(rect, app) => Signal::CaretMoved(rect, app),
+                    a11y::FocusEvent::NoCaret(app) => Signal::CaretLost(app),
                 };
                 if field_tx.send(Ok(signal)).is_err() {
                     break;
@@ -605,6 +605,8 @@ fn run() -> Result<()> {
     }
     // Последняя известная каретка (из AT-SPI-событий) — для режима auto.
     let mut last_caret: Option<(i16, i16)> = None;
+    // Приложение, которому эта каретка принадлежит.
+    let mut last_caret_app: Option<String> = None;
     // Трей необязателен: без StatusNotifierWatcher демон работает как обычно.
     let tray_state = tray::TrayState::new();
     let _tray = tray::spawn(&tray_state);
@@ -632,6 +634,10 @@ fn run() -> Result<()> {
             }
             Ok(Ok(Signal::Focus)) => {
                 log::debug("фокус: сменилось активное окно");
+                // Каретка принадлежит прежнему окну — она больше не валидна.
+                // AT-SPI пришлёт новую, если в новом окне есть текстовое поле.
+                last_caret = None;
+                last_caret_app = None;
                 if runtime.cfg.behavior.show_on_focus {
                     let allowed = if runtime.cfg.behavior.focus_requires_text_field {
                         let worker = a11y.get_or_insert_with(a11y::A11y::spawn);
@@ -664,22 +670,28 @@ fn run() -> Result<()> {
                     }
                 }
             }
-            Ok(Ok(Signal::CaretLost)) => {
-                if last_caret.is_some() {
-                    log::debug("каретка: фокус не в текстовом поле — позиция сброшена");
+            Ok(Ok(Signal::CaretLost(app))) => {
+                // Внутри того же приложения фокус часто перескакивает на
+                // не-текстовые узлы (окно, документ) — каретку тогда не трогаем.
+                if last_caret_app.as_deref() != Some(app.as_str()) {
+                    if last_caret.is_some() {
+                        log::debug("каретка: фокус в другом приложении без текста — сброс");
+                    }
+                    last_caret = None;
+                    last_caret_app = None;
                 }
-                last_caret = None;
             }
-            Ok(Ok(Signal::CaretMoved(rect))) => {
+            Ok(Ok(Signal::CaretMoved(rect, app))) => {
                 // Только запоминаем позицию: показ запускается сменой раскладки
                 // или фокусом поля, а не каждым движением каретки.
                 last_caret = Some(caret_point(rect));
+                last_caret_app = Some(app);
                 log::debug(&format!(
                     "каретка сдвинулась: ({}, {})",
                     rect.x, rect.y
                 ));
             }
-            Ok(Ok(Signal::FieldFocus(rect))) => {
+            Ok(Ok(Signal::FieldFocus(rect, app))) => {
                 log::debug(&format!(
                     "фокус поля: каретка ({}, {}), показ {}",
                     rect.x,
@@ -689,6 +701,7 @@ fn run() -> Result<()> {
                 if runtime.cfg.behavior.show_on_focus {
                     let caret = caret_point(rect);
                     last_caret = Some(caret);
+                    last_caret_app = Some(app.clone());
                     let anchor = if matches!(
                         runtime.cfg.positioning,
                         Positioning::Caret | Positioning::Auto

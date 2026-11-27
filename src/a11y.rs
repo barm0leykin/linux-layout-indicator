@@ -35,6 +35,9 @@ const NODE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Пауза перед переподключением к AT-SPI (шина может перезапускаться).
 const A11Y_RETRY: Duration = Duration::from_secs(5);
 
+/// Если событий нет дольше этого времени — проверяем, живо ли соединение.
+const A11Y_HEALTH: Duration = Duration::from_secs(30);
+
 /// Не чаще раза в 100 мс обновляем позицию каретки по `text-caret-moved`.
 const CARET_THROTTLE: Duration = Duration::from_millis(100);
 
@@ -360,14 +363,16 @@ const DEEP_TIMEOUT: Duration = Duration::from_millis(6000);
 /// Требует включённой accessibility; при её отсутствии подписка не удастся,
 /// и функция просто завершится.
 /// События, которые слушатель отдаёт главному циклу.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum FocusEvent {
     /// Фокус попал в текстовое поле — можно показать бейдж у каретки.
-    Field(Rect),
+    /// Второй элемент — bus-имя приложения (чтобы не сбрасывать каретку
+    /// при внутренних переходах фокуса в том же приложении).
+    Field(Rect, String),
     /// Каретка сдвинулась внутри уже сфокусированного поля — только обновить позицию.
-    Caret(Rect),
-    /// Фокус ушёл туда, где каретки нет: запомненную позицию нужно сбросить.
-    NoCaret,
+    Caret(Rect, String),
+    /// Фокус ушёл туда, где каретки нет.
+    NoCaret(String),
 }
 
 pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
@@ -417,7 +422,24 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
             let mut app_names: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
 
-            while let Some(item) = events.next().await {
+            loop {
+                // Тишина в событиях — норма (фокус не менялся), но соединение
+                // может умереть молча: раз в 30 с проверяем реестр.
+                let item = match tokio::time::timeout(A11Y_HEALTH, events.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        if connection.root_accessible_on_registry().await.is_err() {
+                            crate::log::debug(
+                                "atspi-события: соединение потеряно — переподключение",
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(item) = item else {
+                    break;
+                };
                 let Ok(event) = item else {
                     continue;
                 };
@@ -441,7 +463,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                         caret_at(connection.connection(), &destination, &path).await
                     {
                         caret_last = Instant::now();
-                        if tx.send(FocusEvent::Caret(rect)).is_err() {
+                        if tx.send(FocusEvent::Caret(rect, destination.clone())).is_err() {
                             break;
                         }
                     }
@@ -499,7 +521,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                     if let Some(rect) = caret_at(connection.connection(), &destination, &path).await
                     {
                         last = Instant::now();
-                        if tx.send(FocusEvent::Field(rect)).is_err() {
+                        if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
                             break;
                         }
                         continue;
@@ -522,7 +544,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                         rect.x, rect.y, rect.w, rect.h
                     ));
                     last = Instant::now();
-                    if tx.send(FocusEvent::Field(rect)).is_err() {
+                    if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
                         break;
                     }
                     continue;
@@ -540,15 +562,15 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                 .await;
                 match deep {
                     Ok(Some((destination, path, rect))) => {
-                        cache.insert(app_key, (destination, path));
+                        cache.insert(app_key.clone(), (destination, path));
                         last = Instant::now();
-                        if tx.send(FocusEvent::Field(rect)).is_err() {
+                        if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
                             break;
                         }
                     }
                     _ => {
                         crate::log::debug("atspi-событие: фокус не текстовый");
-                        if tx.send(FocusEvent::NoCaret).is_err() {
+                        if tx.send(FocusEvent::NoCaret(app_key.clone())).is_err() {
                             break;
                         }
                     }
