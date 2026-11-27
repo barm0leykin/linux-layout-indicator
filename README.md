@@ -69,6 +69,7 @@ cargo build --release
 | `layout-indicator --watch` | печатать каждое переключение раскладки |
 | `layout-indicator --doctor` | диагностика окружения |
 | `layout-indicator --caret-probe` | проверить, доступна ли позиция каретки |
+| `layout-indicator --a11y-listen` | 10 секунд печатать AT-SPI события (диагностика: работают ли они в сессии) |
 | `layout-indicator --print-config` | напечатать YAML с настройками по умолчанию |
 | `layout-indicator --install-autostart` | добавить автозапуск в `~/.config/autostart` |
 | `layout-indicator -v` | подробный лог в stderr (journald) |

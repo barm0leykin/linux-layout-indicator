@@ -154,6 +154,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--caret-probe") {
         return caret_probe();
     }
+    if args.iter().any(|a| a == "--a11y-listen") {
+        return a11y_listen();
+    }
     if let Some(text) = arg_value(&args, "--demo") {
         return demo(&text);
     }
@@ -347,6 +350,17 @@ fn wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+/// Относится ли запомненная каретка к текущему активному окну.
+///
+/// Сравниваем геометрию окна на момент записи каретки с текущей. Если KWin
+/// геометрию не сообщает (X11), считаем каретку действительной.
+fn caret_matches_window(caret_window: Option<(i32, i32, i32, i32)>) -> bool {
+    match (caret_window, focus_kwin::active_window_rect()) {
+        (Some(recorded), Some(current)) => recorded == current,
+        _ => true,
+    }
+}
+
 /// Экранная точка каретки.
 ///
 /// Под Wayland приложение не знает своего положения на экране, поэтому AT-SPI
@@ -365,6 +379,43 @@ fn caret_point(rect: a11y::Rect) -> (i16, i16) {
 
 fn clamp_i16(value: i32) -> i16 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// Диагностика шины AT-SPI (`--a11y-listen`): 10 секунд печатает события.
+///
+/// Если при клике в текстовое поле ничего не печатается — AT-SPI в сессии
+/// не доставляет события (выключена accessibility или демон не работает).
+fn a11y_listen() -> Result<()> {
+    log::init(true);
+    println!("слушаю AT-SPI 10 секунд — кликните в текстовое поле…");
+    let (tx, rx) = mpsc::channel();
+    a11y::spawn_focus_listener(tx, true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = 0usize;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(a11y::FocusEvent::Field(rect, app)) => {
+                seen += 1;
+                println!("фокус поля [{app}]: каретка ({}, {})", rect.x, rect.y);
+            }
+            Ok(a11y::FocusEvent::Caret(rect, _)) => {
+                seen += 1;
+                println!("каретка сдвинулась: ({}, {})", rect.x, rect.y);
+            }
+            Ok(a11y::FocusEvent::NoCaret(app)) => {
+                println!("фокус вне текста [{app}]");
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if seen == 0 {
+        println!(
+            "событий не было: проверьте accessibility (org.a11y.Status.IsEnabled) \
+             и работу at-spi2-registryd — см. README"
+        );
+    }
+    Ok(())
 }
 
 /// Проверка получения позиции каретки (`--caret-probe`).
@@ -391,6 +442,8 @@ struct BadgeContext<'a> {
     position: &'a mut (i16, i16),
     click: &'a click::ClickState,
     last_caret: Option<(i16, i16)>,
+    /// Геометрия окна, к которому относилась каретка (для проверки актуальности).
+    caret_window: Option<(i32, i32, i32, i32)>,
 }
 
 /// Показать бейдж с учётом подавления и пересчёта позиции.
@@ -421,7 +474,16 @@ fn show_badge(
         let monitors = screen::monitors();
         let anchor = match anchor_override {
             Some(anchor) => anchor,
-            None => resolve_anchor(ctx.runtime, overlay, ctx.a11y, ctx.click, ctx.last_caret)?,
+            None => {
+                // Каретка действительна, только если активное окно то же, в котором
+                // она была записана: иначе это «каретка из прошлого окна».
+                let caret = if caret_matches_window(ctx.caret_window) {
+                    ctx.last_caret
+                } else {
+                    None
+                };
+                resolve_anchor(ctx.runtime, overlay, ctx.a11y, ctx.click, caret)?
+            }
         };
         *ctx.position = position_for(&ctx.runtime.cfg, anchor, overlay, &monitors);
     }
@@ -607,6 +669,8 @@ fn run() -> Result<()> {
     let mut last_caret: Option<(i16, i16)> = None;
     // Приложение, которому эта каретка принадлежит.
     let mut last_caret_app: Option<String> = None;
+    // Окно, к которому относилась каретка.
+    let mut last_caret_window: Option<(i32, i32, i32, i32)> = None;
     // Трей необязателен: без StatusNotifierWatcher демон работает как обычно.
     let tray_state = tray::TrayState::new();
     let _tray = tray::spawn(&tray_state);
@@ -629,15 +693,12 @@ fn run() -> Result<()> {
                     position: &mut position,
                     click: click_state.as_ref(),
                     last_caret,
+                    caret_window: last_caret_window,
                 };
                 show_badge(&mut ctx, &mut presenter, group, None, false)?;
             }
             Ok(Ok(Signal::Focus)) => {
                 log::debug("фокус: сменилось активное окно");
-                // Каретка принадлежит прежнему окну — она больше не валидна.
-                // AT-SPI пришлёт новую, если в новом окне есть текстовое поле.
-                last_caret = None;
-                last_caret_app = None;
                 if runtime.cfg.behavior.show_on_focus {
                     let allowed = if runtime.cfg.behavior.focus_requires_text_field {
                         let worker = a11y.get_or_insert_with(a11y::A11y::spawn);
@@ -655,6 +716,7 @@ fn run() -> Result<()> {
                             position: &mut position,
                             click: click_state.as_ref(),
                             last_caret,
+                            caret_window: last_caret_window,
                         };
                         show_badge(&mut ctx, &mut presenter, last_group, None, true)?;
                     } else {
@@ -679,6 +741,7 @@ fn run() -> Result<()> {
                     }
                     last_caret = None;
                     last_caret_app = None;
+                    last_caret_window = None;
                 }
             }
             Ok(Ok(Signal::CaretMoved(rect, app))) => {
@@ -686,6 +749,7 @@ fn run() -> Result<()> {
                 // или фокусом поля, а не каждым движением каретки.
                 last_caret = Some(caret_point(rect));
                 last_caret_app = Some(app);
+                last_caret_window = focus_kwin::active_window_rect();
                 log::debug(&format!(
                     "каретка сдвинулась: ({}, {})",
                     rect.x, rect.y
@@ -702,6 +766,7 @@ fn run() -> Result<()> {
                     let caret = caret_point(rect);
                     last_caret = Some(caret);
                     last_caret_app = Some(app.clone());
+                    last_caret_window = focus_kwin::active_window_rect();
                     let anchor = if matches!(
                         runtime.cfg.positioning,
                         Positioning::Caret | Positioning::Auto
@@ -720,6 +785,7 @@ fn run() -> Result<()> {
                         position: &mut position,
                         click: click_state.as_ref(),
                         last_caret,
+                    caret_window: last_caret_window,
                     };
                     show_badge(&mut ctx, &mut presenter, last_group, anchor, true)?;
                 }
