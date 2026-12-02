@@ -434,6 +434,13 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                             );
                             break;
                         }
+                        // Соединение живо, но события могут не приходить (шина
+                        // перезапускалась) — повторяем подписку, это безопасно.
+                        if let Err(err) = connection.register_event::<ObjectEvents>().await {
+                            crate::log::debug(&format!(
+                                "atspi-события: переподписка не удалась: {err}"
+                            ));
+                        }
                         continue;
                     }
                 };
