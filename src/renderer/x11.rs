@@ -197,9 +197,17 @@ impl X11Overlay {
             return None;
         }
         let geometry = self.conn.get_geometry(window).ok()?.reply().ok()?;
+        // get_geometry отдаёт координаты относительно родителя (у окон с рамкой
+        // это WM-фрейм, почти всегда 0,0). Переводим в координаты корня.
+        let translated = self
+            .conn
+            .translate_coordinates(window, self.root, 0, 0)
+            .ok()?
+            .reply()
+            .ok()?;
         Some((
-            i32::from(geometry.x),
-            i32::from(geometry.y),
+            i32::from(translated.dst_x),
+            i32::from(translated.dst_y),
             i32::from(geometry.width),
             i32::from(geometry.height),
         ))

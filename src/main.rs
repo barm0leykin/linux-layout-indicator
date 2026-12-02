@@ -490,8 +490,16 @@ fn show_badge(
                 // Каретка действительна, только если активное окно то же, в котором
                 // она была записана: иначе это «каретка из прошлого окна».
                 let caret = if caret_matches_window(ctx.last_caret, ctx.caret_window, overlay) {
+                    if let Some(point) = ctx.last_caret {
+                        log::debug(&format!("каретка принята: {point:?}"));
+                    }
                     ctx.last_caret
                 } else {
+                    log::debug(&format!(
+                        "каретка отклонена: {:?} вне активного окна {:?}",
+                        ctx.last_caret,
+                        overlay.active_window_rect()
+                    ));
                     None
                 };
                 resolve_anchor(ctx.runtime, overlay, ctx.a11y, ctx.click, caret)?

@@ -15,7 +15,7 @@ use x11rb::protocol::xinput::{ConnectionExt as _, EventMask, XIEventMask};
 use x11rb::protocol::xproto::ConnectionExt as _;
 
 /// Насколько «свежим» должен быть клик, чтобы его использовать.
-const CLICK_TTL: Duration = Duration::from_secs(15);
+const CLICK_TTL: Duration = Duration::from_secs(3);
 
 /// Последний левый клик.
 pub struct ClickState {
