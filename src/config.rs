@@ -222,6 +222,10 @@ pub struct Behavior {
     /// не дал результата. Нужно для Qt-приложений; первый раз может быть
     /// медленным (секунды), дальше объект кэшируется по приложению.
     pub deep_search: bool,
+    /// Использовать ли AT-SPI для позиции каретки. `false` — приложение
+    /// вообще не подключается к accessibility (на Ubuntu 22.04 + Qt
+    /// включённый ATK-мост роняет Qt-приложения, включая plasmashell).
+    pub use_a11y: bool,
     /// Перечитывать конфиг при изменении файла.
     pub hot_reload: bool,
 }
@@ -233,6 +237,7 @@ impl Default for Behavior {
             show_on_focus: false,
             focus_requires_text_field: false,
             deep_search: false,
+            use_a11y: true,
             hot_reload: true,
         }
     }

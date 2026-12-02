@@ -655,9 +655,10 @@ fn run() -> Result<()> {
         }
     });
     // Фокус элемента через AT-SPI — ловит клик по полю в уже активном окне.
-    // Поднимаем всегда: при hot reload опции show_on_focus обработчик сам
-    // решит, реагировать или нет, а повторно поток уже не создать.
-    {
+    // Если accessibility отключена в конфиге, не подключаемся вовсе.
+    if !runtime.cfg.behavior.use_a11y {
+        log::info("a11y: выключена конфигом (behavior.use_a11y: false)");
+    } else {
         let field_tx = tx.clone();
         let deep_search = runtime.cfg.behavior.deep_search;
         thread::spawn(move || {

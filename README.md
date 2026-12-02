@@ -107,7 +107,8 @@ behavior:
   suppress_fullscreen: true
   show_on_focus: false
   focus_requires_text_field: false
-  deep_search: true      # полный обход дерева a11y (Qt; первый раз медленно)
+  deep_search: false     # обход дерева a11y (нужен Qt; на 22.04 рискованно)
+  use_a11y: true         # false — вообще не подключаться к accessibility (см. предупреждение)
   hot_reload: true
 backend:
   kind: auto             # auto | kde | xkb
