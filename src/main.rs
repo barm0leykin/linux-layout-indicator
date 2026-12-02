@@ -352,9 +352,21 @@ fn wayland_session() -> bool {
 
 /// Относится ли запомненная каретка к текущему активному окну.
 ///
-/// Сравниваем геометрию окна на момент записи каретки с текущей. Если KWin
-/// геометрию не сообщает (X11), считаем каретку действительной.
-fn caret_matches_window(caret_window: Option<(i32, i32, i32, i32)>) -> bool {
+/// X11: каретка должна лежать внутри прямоугольника активного окна.
+/// Wayland: сравниваем геометрию окна на момент записи каретки с текущей
+/// (позиция каретки там относительно окна, поэтому проверять вхождение нельзя).
+fn caret_matches_window(
+    point: Option<(i16, i16)>,
+    caret_window: Option<(i32, i32, i32, i32)>,
+    overlay: &Overlay,
+) -> bool {
+    let Some(point) = point else {
+        return false;
+    };
+    if let Some((x, y, w, h)) = overlay.active_window_rect() {
+        let (px, py) = (i32::from(point.0), i32::from(point.1));
+        return px >= x && px <= x + w && py >= y && py <= y + h;
+    }
     match (caret_window, focus_kwin::active_window_rect()) {
         (Some(recorded), Some(current)) => recorded == current,
         _ => true,
@@ -477,7 +489,7 @@ fn show_badge(
             None => {
                 // Каретка действительна, только если активное окно то же, в котором
                 // она была записана: иначе это «каретка из прошлого окна».
-                let caret = if caret_matches_window(ctx.caret_window) {
+                let caret = if caret_matches_window(ctx.last_caret, ctx.caret_window, overlay) {
                     ctx.last_caret
                 } else {
                     None
@@ -667,8 +679,6 @@ fn run() -> Result<()> {
     }
     // Последняя известная каретка (из AT-SPI-событий) — для режима auto.
     let mut last_caret: Option<(i16, i16)> = None;
-    // Приложение, которому эта каретка принадлежит.
-    let mut last_caret_app: Option<String> = None;
     // Окно, к которому относилась каретка.
     let mut last_caret_window: Option<(i32, i32, i32, i32)> = None;
     // Трей необязателен: без StatusNotifierWatcher демон работает как обычно.
@@ -732,30 +742,21 @@ fn run() -> Result<()> {
                     }
                 }
             }
-            Ok(Ok(Signal::CaretLost(app))) => {
-                // Внутри того же приложения фокус часто перескакивает на
-                // не-текстовые узлы (окно, документ) — каретку тогда не трогаем.
-                if last_caret_app.as_deref() != Some(app.as_str()) {
-                    if last_caret.is_some() {
-                        log::debug("каретка: фокус в другом приложении без текста — сброс");
-                    }
-                    last_caret = None;
-                    last_caret_app = None;
-                    last_caret_window = None;
-                }
+            Ok(Ok(Signal::CaretLost(_app))) => {
+                // Каретку не стираем: она пригодится, если вернуться в то же окно.
+                // Актуальность проверяется при показе — по попаданию в активное окно.
             }
-            Ok(Ok(Signal::CaretMoved(rect, app))) => {
+            Ok(Ok(Signal::CaretMoved(rect, _app))) => {
                 // Только запоминаем позицию: показ запускается сменой раскладки
                 // или фокусом поля, а не каждым движением каретки.
                 last_caret = Some(caret_point(rect));
-                last_caret_app = Some(app);
                 last_caret_window = focus_kwin::active_window_rect();
                 log::debug(&format!(
                     "каретка сдвинулась: ({}, {})",
                     rect.x, rect.y
                 ));
             }
-            Ok(Ok(Signal::FieldFocus(rect, app))) => {
+            Ok(Ok(Signal::FieldFocus(rect, _app))) => {
                 log::debug(&format!(
                     "фокус поля: каретка ({}, {}), показ {}",
                     rect.x,
@@ -765,7 +766,6 @@ fn run() -> Result<()> {
                 if runtime.cfg.behavior.show_on_focus {
                     let caret = caret_point(rect);
                     last_caret = Some(caret);
-                    last_caret_app = Some(app.clone());
                     last_caret_window = focus_kwin::active_window_rect();
                     let anchor = if matches!(
                         runtime.cfg.positioning,
