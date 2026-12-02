@@ -8,7 +8,7 @@
 //! зависшее приложение не блокировало демон.
 
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,25 @@ pub struct Rect {
 
 enum Request {
     CaretRect(mpsc::Sender<Option<Rect>>),
+    /// Каретка у последнего найденного текстового объекта (быстро, без обхода).
+    CaretNow(mpsc::Sender<Option<Rect>>),
+}
+
+/// Последний текстовый объект (bus-имя, путь) — общий для слушателя и воркера.
+///
+/// Позволяет спросить каретку напрямую в момент показа: события AT-SPI
+/// в некоторых сессиях приходят нестабильно.
+static LAST_TEXT: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Известен ли последний текстовый объект (значит, AT-SPI что-то находил).
+pub fn has_last_text() -> bool {
+    LAST_TEXT.lock().map(|slot| slot.is_some()).unwrap_or(false)
+}
+
+fn remember_text(destination: String, path: String) {
+    if let Ok(mut slot) = LAST_TEXT.lock() {
+        *slot = Some((destination, path));
+    }
 }
 
 /// Дескриптор фонового AT-SPI-воркера.
@@ -68,6 +87,13 @@ impl A11y {
     }
 
     /// Прямоугольник каретки в координатах экрана, если удалось получить.
+    /// Каретка у последнего текстового объекта (без обхода дерева).
+    pub fn caret_now(&self, timeout: Duration) -> Option<Rect> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx.send(Request::CaretNow(reply_tx)).ok()?;
+        reply_rx.recv_timeout(timeout).ok().flatten()
+    }
+
     pub fn caret_rect(&self, timeout: Duration) -> Option<Rect> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx.send(Request::CaretRect(reply_tx)).ok()?;
@@ -92,8 +118,11 @@ fn worker(rx: mpsc::Receiver<Request>) {
         Err(err) => {
             crate::log::debug(&format!("atspi: нет соединения — {err}"));
             for request in rx {
-                let Request::CaretRect(reply) = request;
-                let _ = reply.send(None);
+                match request {
+                    Request::CaretRect(reply) | Request::CaretNow(reply) => {
+                        let _ = reply.send(None);
+                    }
+                }
             }
             return;
         }
@@ -101,6 +130,20 @@ fn worker(rx: mpsc::Receiver<Request>) {
 
     for request in rx {
         match request {
+            Request::CaretNow(reply) => {
+                let rect = runtime.block_on(async {
+                    let slot = LAST_TEXT.lock().ok().and_then(|slot| slot.clone());
+                    let (destination, path) = slot?;
+                    tokio::time::timeout(
+                        NODE_TIMEOUT,
+                        caret_at(connection.connection(), &destination, &path),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                });
+                let _ = reply.send(rect);
+            }
             Request::CaretRect(reply) => {
                 // Диагностика: LAYOUT_INDICATOR_A11Y_TIMEOUT_MS=8000 увеличивает
                 // бюджет поиска (по умолчанию 800 мс — чтобы не тормозить показ).
@@ -469,6 +512,7 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                     if let Some(rect) =
                         caret_at(connection.connection(), &destination, &path).await
                     {
+                        remember_text(destination.clone(), path.clone());
                         caret_last = Instant::now();
                         if tx.send(FocusEvent::Caret(rect, destination.clone())).is_err() {
                             break;
@@ -545,7 +589,25 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
                     crate::log::debug("atspi-событие: объект фокуса недоступен");
                     continue;
                 };
-                if let Some(rect) = caret_in_subtree(&proxy, &mut 150).await {
+                // Qt-приложения на этой платформе падают при обращении к их
+                // дереву доступности (ATK-мост Qt 5.15) — не трогаем их вовсе.
+                // Каретки у них обычно и нет; GTK работает как раньше.
+                let toolkit = proxy
+                    .get_attributes()
+                    .await
+                    .ok()
+                    .and_then(|attrs| attrs.get("toolkit").cloned())
+                    .unwrap_or_default();
+                if toolkit.to_ascii_lowercase().contains("qt") {
+                    crate::log::debug(&format!("atspi: Qt-приложение пропущено ({toolkit})"));
+                    continue;
+                }
+
+                if let Some(rect) = caret_in_subtree(&proxy, &mut 12).await {
+                    remember_text(
+                        state_changed.item.name().map(|n| n.to_string()).unwrap_or_default(),
+                        state_changed.item.path().to_string(),
+                    );
                     crate::log::debug(&format!(
                         "atspi: каретка в поле ({}, {}) {}x{}",
                         rect.x, rect.y, rect.w, rect.h

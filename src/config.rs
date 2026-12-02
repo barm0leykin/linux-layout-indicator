@@ -232,7 +232,7 @@ impl Default for Behavior {
             suppress_fullscreen: true,
             show_on_focus: false,
             focus_requires_text_field: false,
-            deep_search: true,
+            deep_search: false,
             hot_reload: true,
         }
     }

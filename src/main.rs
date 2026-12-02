@@ -489,7 +489,7 @@ fn show_badge(
             None => {
                 // Каретка действительна, только если активное окно то же, в котором
                 // она была записана: иначе это «каретка из прошлого окна».
-                let caret = if caret_matches_window(ctx.last_caret, ctx.caret_window, overlay) {
+                let mut caret = if caret_matches_window(ctx.last_caret, ctx.caret_window, overlay) {
                     if let Some(point) = ctx.last_caret {
                         log::debug(&format!("каретка принята: {point:?}"));
                     }
@@ -502,6 +502,18 @@ fn show_badge(
                     ));
                     None
                 };
+                // События AT-SPI могут не доходить — спрашиваем каретку напрямую
+                // у последнего текстового объекта (быстро, без обхода дерева).
+                if caret.is_none() && a11y::has_last_text() {
+                    let worker = ctx.a11y.get_or_insert_with(a11y::A11y::spawn);
+                    if let Some(rect) = worker.caret_now(Duration::from_millis(200)) {
+                        let point = caret_point(rect);
+                        if caret_matches_window(Some(point), ctx.caret_window, overlay) {
+                            log::debug(&format!("каретка (по запросу): {point:?}"));
+                            caret = Some(point);
+                        }
+                    }
+                }
                 resolve_anchor(ctx.runtime, overlay, ctx.a11y, ctx.click, caret)?
             }
         };
