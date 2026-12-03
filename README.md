@@ -12,6 +12,7 @@
 
 - [PRD.md](PRD.md) — требования, архитектура, риски
 - [tasks.md](tasks.md) — задачи по этапам
+- [docs/status.md](docs/status.md) — **состояние: что сделано, проблемы, обходы, планы**
 - [docs/design.md](docs/design.md) — **сущности, слои и паттерны проектирования**
 - [docs/spike-report.md](docs/spike-report.md) — результаты технической разведки
 
