@@ -11,9 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Версия зафиксирована в rust-toolchain.toml — CI и локальная сборка
+      # используют одинаковые rustc/clippy.
       - name: Установить Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.85.1"
           components: rustfmt, clippy
 
       - name: Кэш cargo
