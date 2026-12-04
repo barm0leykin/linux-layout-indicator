@@ -344,6 +344,20 @@ packaging/build-deb.sh
 
 Для Arch — заготовка в [packaging/PKGBUILD](packaging/PKGBUILD) (требует публичного репозитория).
 
+### Релиз через CI
+
+`.github/workflows/release.yml` собирает `.deb` и прикладывает его к релизу
+GitHub. Запуск — пуш тега `v*`:
+
+```sh
+git tag v0.1.0          # версию сверить с Cargo.toml
+git push origin v0.1.0  # → workflow Release → .deb в релизе
+```
+
+Тот же workflow можно запустить вручную (Actions → Release → Run workflow)
+с указанием тега. Пакет перед публикацией ставится в контейнере и
+проверяется `layout-indicator --print-config`.
+
 ## Структура
 
 ```

@@ -1,0 +1,73 @@
+name: Release
+
+# Собирает .deb и прикладывает его к GitHub-релизу.
+# Запуск: пуш тега v* (например, v0.1.0) или вручную с указанием тега.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза (например, v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      # Версия та же, что и в CI (rust-toolchain.toml).
+      - name: Установить Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.1"
+
+      - name: Кэш cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Сверить тег и версию
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "версия Cargo.toml: $VERSION, тег: $TAG"
+          case "$TAG" in
+            v"$VERSION"|"$VERSION") ;;
+            *) echo "::warning::тег $TAG не совпадает с версией $VERSION" ;;
+          esac
+
+      - name: Собрать .deb
+        run: packaging/build-deb.sh
+
+      - name: Проверить пакет
+        run: |
+          DEB=$(ls target/debian/*.deb | head -1)
+          echo "пакет: $DEB"
+          dpkg-deb -I "$DEB"
+          echo "--- содержимое ---"
+          dpkg-deb -c "$DEB"
+          # Ставим в контейнер: ловит битые зависимости и права.
+          sudo apt-get install -y "./$DEB"
+          layout-indicator --print-config >/dev/null
+          echo "установка и запуск: ок"
+
+      - name: Создать релиз и приложить .deb
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          NOTES=$(printf 'Сборка из %s.\n\nУстановка: `sudo apt install ./layout-indicator_*.deb`' "${GITHUB_SHA::8}")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/debian/*.deb --clobber
+          else
+            gh release create "$TAG" target/debian/*.deb --title "$TAG" --notes "$NOTES"
+          fi
