@@ -379,8 +379,10 @@ mod tests {
 
     #[test]
     fn scaled_multiplies_geometry_and_keeps_colors() {
-        let mut app = Appearance::default();
-        app.background_color = Some(Color::new(9, 8, 7));
+        let app = Appearance {
+            background_color: Some(Color::new(9, 8, 7)),
+            ..Appearance::default()
+        };
         let scaled = app.scaled(2.0);
         assert_eq!(scaled.width, app.width * 2);
         assert_eq!(scaled.height, app.height * 2);

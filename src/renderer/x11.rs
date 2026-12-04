@@ -294,12 +294,14 @@ impl X11Overlay {
     }
 }
 
-
 /// Подсказки окну: не забирать фокус и не участвовать в списках окон.
 ///
 /// Без них некоторые оконные менеджеры могут активировать оверлей, когда он
 /// появляется под курсором, — и фокус уходит из поля, куда печатает пользователь.
-fn set_overlay_hints(conn: &impl Connection, window: x11rb::protocol::xproto::Window) -> Result<()> {
+fn set_overlay_hints(
+    conn: &impl Connection,
+    window: x11rb::protocol::xproto::Window,
+) -> Result<()> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
     use x11rb::wrapper::ConnectionExt as _;
 
@@ -313,9 +315,7 @@ fn set_overlay_hints(conn: &impl Connection, window: x11rb::protocol::xproto::Wi
         &hints,
     )?;
 
-    let atom = |name: &[u8]| -> Result<u32> {
-        Ok(conn.intern_atom(false, name)?.reply()?.atom)
-    };
+    let atom = |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
 
     let type_atom = atom(b"_NET_WM_WINDOW_TYPE")?;
     let notification = atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?;
@@ -340,7 +340,13 @@ fn set_overlay_hints(conn: &impl Connection, window: x11rb::protocol::xproto::Wi
     )?;
 
     let user_time = atom(b"_NET_WM_USER_TIME")?;
-    conn.change_property32(PropMode::REPLACE, window, user_time, AtomEnum::CARDINAL, &[0])?;
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        user_time,
+        AtomEnum::CARDINAL,
+        &[0],
+    )?;
 
     Ok(())
 }

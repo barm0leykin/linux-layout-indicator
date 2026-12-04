@@ -51,8 +51,8 @@ use screen::Monitor;
 /// в точке, скрыть, отдать геометрию. Всё, что специфично для X11 (курсор,
 /// активное окно), на Wayland деградирует молча.
 enum Overlay {
-    Wayland(WaylandOverlay),
-    X11(X11Overlay),
+    Wayland(Box<WaylandOverlay>),
+    X11(Box<X11Overlay>),
 }
 
 impl Overlay {
@@ -76,7 +76,6 @@ impl Overlay {
             Self::X11(inner) => inner.pointer_position(),
         }
     }
-
 
     fn root_size(&self) -> (u16, u16) {
         match self {
@@ -379,7 +378,7 @@ fn caret_matches_window(
 /// отдаёт координаты каретки **относительно окна**. Прибавляем позицию активного
 /// окна, которую на KDE сообщает KWin-скрипт. На X11 координаты уже экранные.
 fn caret_point(rect: a11y::Rect) -> (i16, i16) {
-    let (mut x, mut y) = (i32::from(rect.x), i32::from(rect.y));
+    let (mut x, mut y) = (rect.x, rect.y);
     if wayland_session() {
         if let Some((window_x, window_y, _width, _height)) = focus_kwin::active_window_rect() {
             x += window_x;
@@ -551,7 +550,7 @@ fn open_overlay(cfg: &mut Config) -> Option<Overlay> {
                 log::info("бейдж: нативный Wayland (layer-shell)");
                 // На Wayland композитор есть всегда — прозрачность работает.
                 apply_environment(cfg, true);
-                return Some(Overlay::Wayland(overlay));
+                return Some(Overlay::Wayland(Box::new(overlay)));
             }
             Err(err) => log::info(&format!("нативный Wayland недоступен: {err}")),
         }
@@ -565,7 +564,7 @@ fn open_overlay(cfg: &mut Config) -> Option<Overlay> {
                 log::info("бейдж: X11");
             }
             apply_environment(cfg, overlay.compositor_present());
-            Some(Overlay::X11(overlay))
+            Some(Overlay::X11(Box::new(overlay)))
         }
         Err(err) => {
             log::info(&format!("бейдж недоступен: нет X11 ({err})"));
@@ -772,17 +771,18 @@ fn run() -> Result<()> {
                 // или фокусом поля, а не каждым движением каретки.
                 last_caret = Some(caret_point(rect));
                 last_caret_window = focus_kwin::active_window_rect();
-                log::debug(&format!(
-                    "каретка сдвинулась: ({}, {})",
-                    rect.x, rect.y
-                ));
+                log::debug(&format!("каретка сдвинулась: ({}, {})", rect.x, rect.y));
             }
             Ok(Ok(Signal::FieldFocus(rect, _app))) => {
                 log::debug(&format!(
                     "фокус поля: каретка ({}, {}), показ {}",
                     rect.x,
                     rect.y,
-                    if runtime.cfg.behavior.show_on_focus { "включён" } else { "выключен" }
+                    if runtime.cfg.behavior.show_on_focus {
+                        "включён"
+                    } else {
+                        "выключен"
+                    }
                 ));
                 if runtime.cfg.behavior.show_on_focus {
                     let caret = caret_point(rect);
@@ -806,7 +806,7 @@ fn run() -> Result<()> {
                         position: &mut position,
                         click: click_state.as_ref(),
                         last_caret,
-                    caret_window: last_caret_window,
+                        caret_window: last_caret_window,
                     };
                     show_badge(&mut ctx, &mut presenter, last_group, anchor, true)?;
                 }
@@ -832,7 +832,10 @@ fn run() -> Result<()> {
                     let layers = presenter.layers();
                     let refs: Vec<Layer<'_>> =
                         layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                    let style = runtime.cfg.appearance.scaled(overlay.scale_at(position.0, position.1) as f32);
+                    let style = runtime
+                        .cfg
+                        .appearance
+                        .scaled(overlay.scale_at(position.0, position.1) as f32);
                     let pixmap = render_badge(&style, &runtime.font, &refs, opacity)
                         .context("не удалось отрисовать бейдж")?;
                     overlay.draw_at(&pixmap, position.0, position.1)?;
@@ -926,7 +929,9 @@ fn demo(text: &str) -> Result<()> {
             Some(opacity) => {
                 let layers = presenter.layers();
                 let refs: Vec<Layer<'_>> = layers.iter().map(|(t, a)| Layer::new(t, *a)).collect();
-                let style = cfg.appearance.scaled(overlay.scale_at(position.0, position.1) as f32);
+                let style = cfg
+                    .appearance
+                    .scaled(overlay.scale_at(position.0, position.1) as f32);
                 let pixmap = render_badge(&style, &font, &refs, opacity)
                     .context("не удалось отрисовать бейдж")?;
                 overlay.draw_at(&pixmap, position.0, position.1)?;
@@ -981,9 +986,7 @@ fn position_for(
     // Границы: монитор под точкой привязки, иначе весь корневой экран.
     let bounds = overlay
         .bounds_at(anchor.0, anchor.1)
-        .or_else(|| {
-            screen::monitor_at(monitors, px, py).map(|m| (m.x, m.y, m.right(), m.bottom()))
-        })
+        .or_else(|| screen::monitor_at(monitors, px, py).map(|m| (m.x, m.y, m.right(), m.bottom())))
         .unwrap_or_else(|| {
             let (sw, sh) = overlay.root_size();
             (0, 0, i32::from(sw), i32::from(sh))
@@ -1026,9 +1029,7 @@ fn doctor() -> Result<()> {
     }
 
     if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-        println!(
-            "сессия Wayland: бейдж — через layer-shell (KDE/sway) или Xwayland (GNOME)"
-        );
+        println!("сессия Wayland: бейдж — через layer-shell (KDE/sway) или Xwayland (GNOME)");
     }
 
     let cfg = Config::load()?;

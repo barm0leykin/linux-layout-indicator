@@ -15,9 +15,9 @@
 //! Скрипт безвреден: он только вызывает наш метод и ничего не меняет.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -179,9 +179,7 @@ async fn serve(tx: mpsc::Sender<()>) -> Result<()> {
         .await
         .context("не удалось занять имя D-Bus")?;
 
-    let service = FocusService {
-        tx: Mutex::new(tx),
-    };
+    let service = FocusService { tx: Mutex::new(tx) };
     connection
         .object_server()
         .at(PATH, service)
@@ -273,7 +271,10 @@ async fn load_script(connection: &zbus::Connection, path: &std::path::Path) -> R
     let path = path.to_string_lossy().to_string();
 
     // Перезагружаем всегда: после падения процесса в KWin мог остаться старый скрипт.
-    if let Ok(true) = proxy.call::<_, _, bool>("isScriptLoaded", &(SCRIPT_NAME,)).await {
+    if let Ok(true) = proxy
+        .call::<_, _, bool>("isScriptLoaded", &(SCRIPT_NAME,))
+        .await
+    {
         let _ = proxy
             .call::<_, _, bool>("unloadScript", &(SCRIPT_NAME,))
             .await;
@@ -285,7 +286,10 @@ async fn load_script(connection: &zbus::Connection, path: &std::path::Path) -> R
         .context("loadScript")?;
 
     // start() запускает загруженные, но ещё не запущенные скрипты.
-    proxy.call::<_, _, ()>("start", &()).await.context("start")?;
+    proxy
+        .call::<_, _, ()>("start", &())
+        .await
+        .context("start")?;
 
     // Дадим KWin мгновение на инициализацию скрипта.
     tokio::time::sleep(Duration::from_millis(150)).await;

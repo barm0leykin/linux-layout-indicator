@@ -95,8 +95,8 @@ struct State {
 impl WaylandOverlay {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let connection = Connection::connect_to_env().context("нет Wayland-дисплея")?;
-        let (globals, mut queue) = registry_queue_init::<State>(&connection)
-            .context("инициализация реестра Wayland")?;
+        let (globals, mut queue) =
+            registry_queue_init::<State>(&connection).context("инициализация реестра Wayland")?;
         let qh = queue.handle();
 
         let compositor: wl_compositor::WlCompositor = globals
@@ -254,9 +254,7 @@ impl WaylandOverlay {
         }
         if let Some(buffer) = &surface.buffer {
             surface.surface.attach(Some(buffer), 0, 0);
-            surface
-                .surface
-                .damage_buffer(0, 0, bw as i32, bh as i32);
+            surface.surface.damage_buffer(0, 0, bw as i32, bh as i32);
             surface.surface.commit();
             surface.visible = true;
         }
@@ -295,9 +293,7 @@ impl WaylandOverlay {
         if let Some(buffer) = &surface.buffer {
             let (bw, bh) = surface.buffer_size();
             surface.surface.attach(Some(buffer), 0, 0);
-            surface
-                .surface
-                .damage_buffer(0, 0, bw as i32, bh as i32);
+            surface.surface.damage_buffer(0, 0, bw as i32, bh as i32);
             surface.surface.commit();
         }
         surface.visible = false;

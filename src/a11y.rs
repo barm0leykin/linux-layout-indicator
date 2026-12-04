@@ -195,7 +195,10 @@ async fn application_name(
         if child.name().map(|name| name.to_string()).as_deref() != Some(destination) {
             continue;
         }
-        let proxy = child.as_accessible_proxy(connection.connection()).await.ok()?;
+        let proxy = child
+            .as_accessible_proxy(connection.connection())
+            .await
+            .ok()?;
         return proxy.name().await.ok();
     }
     None
@@ -255,9 +258,7 @@ async fn find_caret(
         if let Ok(Ok(state)) = tokio::time::timeout(NODE_TIMEOUT, proxy.get_state()).await {
             if state.contains(State::Focused) {
                 focused_seen += 1;
-                if let Ok(Some(rect)) =
-                    tokio::time::timeout(NODE_TIMEOUT, caret_of(&proxy)).await
-                {
+                if let Ok(Some(rect)) = tokio::time::timeout(NODE_TIMEOUT, caret_of(&proxy)).await {
                     crate::log::debug(&format!(
                         "atspi: каретка найдена, узлов просмотрено {visited}"
                     ));
@@ -357,9 +358,7 @@ async fn caret_at(conn: &atspi::zbus::Connection, destination: &str, path: &str)
         Ok(offset) => offset,
         Err(err) => {
             if trace() {
-                crate::log::debug(&format!(
-                    "atspi: caret_offset {destination}{path}: {err}"
-                ));
+                crate::log::debug(&format!("atspi: caret_offset {destination}{path}: {err}"));
             }
             return None;
         }
@@ -435,220 +434,232 @@ pub fn spawn_focus_listener(tx: mpsc::Sender<FocusEvent>, deep_search: bool) {
             // AT-SPI может отвалиться (демон шины перезапускается, accessibility
             // включают позже) — переподключаемся, а не умираем тихо.
             loop {
-            let connection = match AccessibilityConnection::new().await {
-                Ok(connection) => connection,
-                Err(err) => {
-                    crate::log::debug(&format!("atspi-события: нет соединения: {err}"));
+                let connection = match AccessibilityConnection::new().await {
+                    Ok(connection) => connection,
+                    Err(err) => {
+                        crate::log::debug(&format!("atspi-события: нет соединения: {err}"));
+                        tokio::time::sleep(A11Y_RETRY).await;
+                        continue;
+                    }
+                };
+
+                if let Err(err) = connection.register_event::<ObjectEvents>().await {
+                    crate::log::debug(&format!(
+                        "atspi-события: подписка не удалась (accessibility выключена?): {err}"
+                    ));
                     tokio::time::sleep(A11Y_RETRY).await;
                     continue;
                 }
-            };
+                crate::log::debug("atspi-события: подписка на фокус активна");
 
-            if let Err(err) = connection.register_event::<ObjectEvents>().await {
-                crate::log::debug(&format!(
-                    "atspi-события: подписка не удалась (accessibility выключена?): {err}"
-                ));
-                tokio::time::sleep(A11Y_RETRY).await;
-                continue;
-            }
-            crate::log::debug("atspi-события: подписка на фокус активна");
+                let stream = connection.event_stream();
+                let mut events = std::pin::pin!(stream);
+                let mut last = Instant::now() - FOCUS_DEBOUNCE;
+                // Троттлинг обновлений каретки: события идут на каждое нажатие.
+                let mut caret_last = Instant::now() - CARET_THROTTLE;
+                // Найденный дорогим обходом текстовый объект запоминаем по приложению.
+                let mut cache: std::collections::HashMap<String, (String, String)> =
+                    std::collections::HashMap::new();
+                // bus-имя приложения -> человекочитаемое имя (кэш для фильтра оболочки).
+                let mut app_names: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
 
-            let stream = connection.event_stream();
-            let mut events = std::pin::pin!(stream);
-            let mut last = Instant::now() - FOCUS_DEBOUNCE;
-            // Троттлинг обновлений каретки: события идут на каждое нажатие.
-            let mut caret_last = Instant::now() - CARET_THROTTLE;
-            // Найденный дорогим обходом текстовый объект запоминаем по приложению.
-            let mut cache: std::collections::HashMap<String, (String, String)> =
-                std::collections::HashMap::new();
-            // bus-имя приложения -> человекочитаемое имя (кэш для фильтра оболочки).
-            let mut app_names: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-
-            loop {
-                // Тишина в событиях — норма (фокус не менялся), но соединение
-                // может умереть молча: раз в 30 с проверяем реестр.
-                let item = match tokio::time::timeout(A11Y_HEALTH, events.next()).await {
-                    Ok(item) => item,
-                    Err(_) => {
-                        if connection.root_accessible_on_registry().await.is_err() {
-                            crate::log::debug(
-                                "atspi-события: соединение потеряно — переподключение",
-                            );
-                            break;
+                loop {
+                    // Тишина в событиях — норма (фокус не менялся), но соединение
+                    // может умереть молча: раз в 30 с проверяем реестр.
+                    let item = match tokio::time::timeout(A11Y_HEALTH, events.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            if connection.root_accessible_on_registry().await.is_err() {
+                                crate::log::debug(
+                                    "atspi-события: соединение потеряно — переподключение",
+                                );
+                                break;
+                            }
+                            // Соединение живо, но события могут не приходить (шина
+                            // перезапускалась) — повторяем подписку, это безопасно.
+                            if let Err(err) = connection.register_event::<ObjectEvents>().await {
+                                crate::log::debug(&format!(
+                                    "atspi-события: переподписка не удалась: {err}"
+                                ));
+                            }
+                            continue;
                         }
-                        // Соединение живо, но события могут не приходить (шина
-                        // перезапускалась) — повторяем подписку, это безопасно.
-                        if let Err(err) = connection.register_event::<ObjectEvents>().await {
-                            crate::log::debug(&format!(
-                                "atspi-события: переподписка не удалась: {err}"
-                            ));
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+                    let Ok(event) = item else {
+                        continue;
+                    };
+                    let Ok(object_event) = ObjectEvents::try_from(event) else {
+                        continue;
+                    };
+
+                    // Каретка сдвинулась внутри активного поля (клик/набор текста):
+                    // обновляем позицию, но бейдж не показываем.
+                    if let ObjectEvents::TextCaretMoved(caret) = &object_event {
+                        if caret_last.elapsed() < CARET_THROTTLE {
+                            continue;
+                        }
+                        let destination = caret
+                            .item
+                            .name()
+                            .map(|name| name.to_string())
+                            .unwrap_or_default();
+                        let path = caret.item.path().to_string();
+                        if let Some(rect) =
+                            caret_at(connection.connection(), &destination, &path).await
+                        {
+                            remember_text(destination.clone(), path.clone());
+                            caret_last = Instant::now();
+                            if tx
+                                .send(FocusEvent::Caret(rect, destination.clone()))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         continue;
                     }
-                };
-                let Some(item) = item else {
-                    break;
-                };
-                let Ok(event) = item else {
-                    continue;
-                };
-                let Ok(object_event) = ObjectEvents::try_from(event) else {
-                    continue;
-                };
 
-                // Каретка сдвинулась внутри активного поля (клик/набор текста):
-                // обновляем позицию, но бейдж не показываем.
-                if let ObjectEvents::TextCaretMoved(caret) = &object_event {
-                    if caret_last.elapsed() < CARET_THROTTLE {
+                    let ObjectEvents::StateChanged(state_changed) = object_event else {
+                        continue;
+                    };
+                    if state_changed.state != State::Focused || !state_changed.enabled {
                         continue;
                     }
-                    let destination = caret
+                    crate::log::debug(&format!(
+                        "atspi: focused-событие {} path={}",
+                        state_changed
+                            .item
+                            .name()
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                        state_changed.item.path()
+                    ));
+                    if last.elapsed() < FOCUS_DEBOUNCE {
+                        continue;
+                    }
+
+                    let app_key = state_changed
                         .item
                         .name()
-                        .map(|name| name.to_string())
+                        .map(|n| n.to_string())
                         .unwrap_or_default();
-                    let path = caret.item.path().to_string();
-                    if let Some(rect) =
-                        caret_at(connection.connection(), &destination, &path).await
-                    {
-                        remember_text(destination.clone(), path.clone());
-                        caret_last = Instant::now();
-                        if tx.send(FocusEvent::Caret(rect, destination.clone())).is_err() {
-                            break;
+
+                    // Оболочка и панели: текстовых полей нет, а обход их дерева
+                    // занимает секунды и блокирует обработку следующих событий.
+                    let app_name = match app_names.get(&app_key) {
+                        Some(name) => name.clone(),
+                        None => {
+                            let name = application_name(&connection, &app_key)
+                                .await
+                                .unwrap_or_default();
+                            app_names.insert(app_key.clone(), name.clone());
+                            name
                         }
+                    };
+                    if trace() {
+                        crate::log::debug(&format!("atspi: приложение {app_key} = {app_name:?}"));
                     }
-                    continue;
-                }
-
-                let ObjectEvents::StateChanged(state_changed) = object_event else {
-                    continue;
-                };
-                if state_changed.state != State::Focused || !state_changed.enabled {
-                    continue;
-                }
-                crate::log::debug(&format!(
-                    "atspi: focused-событие {} path={}",
-                    state_changed.item.name().map(|n| n.to_string()).unwrap_or_default(),
-                    state_changed.item.path()
-                ));
-                if last.elapsed() < FOCUS_DEBOUNCE {
-                    continue;
-                }
-
-                let app_key = state_changed
-                    .item
-                    .name()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
-
-                // Оболочка и панели: текстовых полей нет, а обход их дерева
-                // занимает секунды и блокирует обработку следующих событий.
-                let app_name = match app_names.get(&app_key) {
-                    Some(name) => name.clone(),
-                    None => {
-                        let name = application_name(&connection, &app_key)
-                            .await
-                            .unwrap_or_default();
-                        app_names.insert(app_key.clone(), name.clone());
-                        name
+                    let shell_like = {
+                        let name = app_name.to_ascii_lowercase();
+                        name.contains("gnome-shell")
+                            || name.contains("plasmashell")
+                            || name.contains("kwin")
+                    };
+                    if shell_like {
+                        continue;
                     }
-                };
-                if trace() {
-                    crate::log::debug(&format!("atspi: приложение {app_key} = {app_name:?}"));
-                }
-                let shell_like = {
-                    let name = app_name.to_ascii_lowercase();
-                    name.contains("gnome-shell")
-                        || name.contains("plasmashell")
-                        || name.contains("kwin")
-                };
-                if shell_like {
-                    continue;
-                }
 
-                // 1. Кэш: тот же текстовый объект в этом приложении.
-                if let Some((destination, path)) = cache.get(&app_key).cloned() {
-                    if let Some(rect) = caret_at(connection.connection(), &destination, &path).await
-                    {
+                    // 1. Кэш: тот же текстовый объект в этом приложении.
+                    if let Some((destination, path)) = cache.get(&app_key).cloned() {
+                        if let Some(rect) =
+                            caret_at(connection.connection(), &destination, &path).await
+                        {
+                            last = Instant::now();
+                            if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        cache.remove(&app_key);
+                    }
+
+                    // 2. Быстрый путь: объект из события и его поддерево.
+                    let Ok(proxy) = state_changed
+                        .item
+                        .as_accessible_proxy(connection.connection())
+                        .await
+                    else {
+                        crate::log::debug("atspi-событие: объект фокуса недоступен");
+                        continue;
+                    };
+                    // Qt-приложения на этой платформе падают при обращении к их
+                    // дереву доступности (ATK-мост Qt 5.15) — не трогаем их вовсе.
+                    // Каретки у них обычно и нет; GTK работает как раньше.
+                    let toolkit = proxy
+                        .get_attributes()
+                        .await
+                        .ok()
+                        .and_then(|attrs| attrs.get("toolkit").cloned())
+                        .unwrap_or_default();
+                    if toolkit.to_ascii_lowercase().contains("qt") {
+                        crate::log::debug(&format!("atspi: Qt-приложение пропущено ({toolkit})"));
+                        continue;
+                    }
+
+                    if let Some(rect) = caret_in_subtree(&proxy, &mut 12).await {
+                        remember_text(
+                            state_changed
+                                .item
+                                .name()
+                                .map(|n| n.to_string())
+                                .unwrap_or_default(),
+                            state_changed.item.path().to_string(),
+                        );
+                        crate::log::debug(&format!(
+                            "atspi: каретка в поле ({}, {}) {}x{}",
+                            rect.x, rect.y, rect.w, rect.h
+                        ));
                         last = Instant::now();
                         if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
                             break;
                         }
                         continue;
                     }
-                    cache.remove(&app_key);
-                }
 
-                // 2. Быстрый путь: объект из события и его поддерево.
-                let Ok(proxy) = state_changed
-                    .item
-                    .as_accessible_proxy(connection.connection())
-                    .await
-                else {
-                    crate::log::debug("atspi-событие: объект фокуса недоступен");
-                    continue;
-                };
-                // Qt-приложения на этой платформе падают при обращении к их
-                // дереву доступности (ATK-мост Qt 5.15) — не трогаем их вовсе.
-                // Каретки у них обычно и нет; GTK работает как раньше.
-                let toolkit = proxy
-                    .get_attributes()
-                    .await
-                    .ok()
-                    .and_then(|attrs| attrs.get("toolkit").cloned())
-                    .unwrap_or_default();
-                if toolkit.to_ascii_lowercase().contains("qt") {
-                    crate::log::debug(&format!("atspi: Qt-приложение пропущено ({toolkit})"));
-                    continue;
-                }
-
-                if let Some(rect) = caret_in_subtree(&proxy, &mut 12).await {
-                    remember_text(
-                        state_changed.item.name().map(|n| n.to_string()).unwrap_or_default(),
-                        state_changed.item.path().to_string(),
-                    );
-                    crate::log::debug(&format!(
-                        "atspi: каретка в поле ({}, {}) {}x{}",
-                        rect.x, rect.y, rect.w, rect.h
-                    ));
-                    last = Instant::now();
-                    if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
-                        break;
-                    }
-                    continue;
-                }
-
-                // 3. Дорогой путь: обход приложения-источника (нужен для Qt).
-                if !deep_search {
-                    crate::log::debug("atspi-событие: фокус не текстовый");
-                    continue;
-                }
-                let deep = tokio::time::timeout(
-                    DEEP_TIMEOUT,
-                    find_caret(&connection, Some(app_key.clone())),
-                )
-                .await;
-                match deep {
-                    Ok(Some((destination, path, rect))) => {
-                        cache.insert(app_key.clone(), (destination, path));
-                        last = Instant::now();
-                        if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
-                            break;
-                        }
-                    }
-                    _ => {
+                    // 3. Дорогой путь: обход приложения-источника (нужен для Qt).
+                    if !deep_search {
                         crate::log::debug("atspi-событие: фокус не текстовый");
-                        if tx.send(FocusEvent::NoCaret(app_key.clone())).is_err() {
-                            break;
+                        continue;
+                    }
+                    let deep = tokio::time::timeout(
+                        DEEP_TIMEOUT,
+                        find_caret(&connection, Some(app_key.clone())),
+                    )
+                    .await;
+                    match deep {
+                        Ok(Some((destination, path, rect))) => {
+                            cache.insert(app_key.clone(), (destination, path));
+                            last = Instant::now();
+                            if tx.send(FocusEvent::Field(rect, app_key.clone())).is_err() {
+                                break;
+                            }
+                        }
+                        _ => {
+                            crate::log::debug("atspi-событие: фокус не текстовый");
+                            if tx.send(FocusEvent::NoCaret(app_key.clone())).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            // Поток событий закончился (шина/демон умерли) — переподключаемся.
-            crate::log::debug("atspi-события: поток прерван, переподключение");
-            tokio::time::sleep(A11Y_RETRY).await;
+                // Поток событий закончился (шина/демон умерли) — переподключаемся.
+                crate::log::debug("atspi-события: поток прерван, переподключение");
+                tokio::time::sleep(A11Y_RETRY).await;
             }
         });
     });
