@@ -89,6 +89,12 @@ impl X11Overlay {
         conn.create_gc(gc, window, &CreateGCAux::default())
             .context("create_gc")?;
 
+        // Явно говорим оконному менеджеру, что окно не должно получать фокус
+        // и не участвует в переключении окон. Без этого некоторые WM могут
+        // активировать его при появлении под курсором — и фокус уходит из
+        // текстового поля, куда пользователь печатает.
+        set_overlay_hints(&conn, window).context("свойства окна-оверлея")?;
+
         conn.flush().context("flush")?;
 
         Ok(Self {
@@ -286,4 +292,55 @@ impl X11Overlay {
         ));
         atoms.contains(&fullscreen_atom)
     }
+}
+
+
+/// Подсказки окну: не забирать фокус и не участвовать в списках окон.
+///
+/// Без них некоторые оконные менеджеры могут активировать оверлей, когда он
+/// появляется под курсором, — и фокус уходит из поля, куда печатает пользователь.
+fn set_overlay_hints(conn: &impl Connection, window: x11rb::protocol::xproto::Window) -> Result<()> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    // WM_HINTS: flags = InputHint|StateHint, input = False, initial_state = Withdrawn.
+    let hints: [u32; 9] = [0x3, 0, 0, 0, 0, 0, 0, 0, 0];
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        AtomEnum::WM_HINTS,
+        AtomEnum::WM_HINTS,
+        &hints,
+    )?;
+
+    let atom = |name: &[u8]| -> Result<u32> {
+        Ok(conn.intern_atom(false, name)?.reply()?.atom)
+    };
+
+    let type_atom = atom(b"_NET_WM_WINDOW_TYPE")?;
+    let notification = atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?;
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        type_atom,
+        AtomEnum::ATOM,
+        &[notification],
+    )?;
+
+    let state_atom = atom(b"_NET_WM_STATE")?;
+    let above = atom(b"_NET_WM_STATE_ABOVE")?;
+    let skip_taskbar = atom(b"_NET_WM_STATE_SKIP_TASKBAR")?;
+    let skip_pager = atom(b"_NET_WM_STATE_SKIP_PAGER")?;
+    conn.change_property32(
+        PropMode::REPLACE,
+        window,
+        state_atom,
+        AtomEnum::ATOM,
+        &[above, skip_taskbar, skip_pager],
+    )?;
+
+    let user_time = atom(b"_NET_WM_USER_TIME")?;
+    conn.change_property32(PropMode::REPLACE, window, user_time, AtomEnum::CARDINAL, &[0])?;
+
+    Ok(())
 }
